@@ -1,6 +1,7 @@
 #include "fd_pack_rebate_sum.h"
 #include "fd_pack.h"
 #include "../../util/fd_hash32.h"
+#include "../../flamenco/runtime/fd_runtime.h"
 
 #define BUNDLE   FD_TXN_P_FLAGS_BUNDLE
 #define IB       FD_TXN_P_FLAGS_INITIALIZER_BUNDLE
@@ -8,6 +9,11 @@
 #define EXECUTE  FD_TXN_P_FLAGS_EXECUTE_SUCCESS
 
 #define TEST_SEED (0x0123456789abcdefUL)
+
+/* Microblocks are limited to MAX_TXN_PER_MICROBLOCK transactions, but
+   execle still passes whole bundles to add_txn, so size the test
+   buffers for the largest bundle. */
+#define TEST_TXN_MAX FD_PACK_MAX_TXN_PER_BUNDLE
 
 static inline void
 fake_transaction( fd_txn_p_t     * txnp,
@@ -98,6 +104,115 @@ test_fixed_seed_collisions_are_distributed( fd_pack_rebate_sum_t * sum ) {
 # undef COLLISION_CNT
 }
 
+/* PEBBLE: fd_pack_rebate_sum_mark_changed gives the same
+   rebate whether it is called before fd_pack_rebate_sum_add_txn (as
+   execle does) or after.  A, C and D are writable in the transaction.
+   A changed (length), B changed but is not writable in txn_out (a
+   demoted account), C changed (data), D did not change.  Then C is the
+   nonce account, which never counts as changed.  Then accounts left
+   without lamports, which fd_runtime_commit_txn deletes: their data
+   counts as empty. */
+
+static fd_txn_out_t committable_txn_out[1];
+static fd_acc_t     committable_acc[4];
+static uchar        committable_data[4][2][4];
+
+static void
+committable_check( fd_pack_rebate_t const * r,
+                   char const *             changed ) {
+  for( ulong i=0UL; i<(ulong)r->writer_cnt; i++ ) {
+    int expect = !!strchr( changed, (char)r->writer_rebates[i].key.b[0] );
+    FD_TEST( r->writer_rebates[i].changed==expect );
+  }
+}
+
+static void
+test_mark_changed( fd_pack_rebate_sum_t * sum ) {
+  union{ fd_pack_rebate_t rebate[1]; uchar footprint[USHORT_MAX]; } report;
+  fd_txn_p_t     txnp[1];
+  fd_acct_addr_t alt[1][MAX_TX_ACCOUNT_LOCKS];
+  fd_acct_addr_t const * _alt[1] = { alt[0] };
+  fake_transaction( txnp, alt[0], 100UL, SANITIZE | EXECUTE, "ABCD", "" );
+
+  fd_txn_out_t * out = committable_txn_out;
+  memset( out, 0, sizeof(fd_txn_out_t) );
+  out->err.is_committable = 1;
+  out->accounts.cnt       = 4UL;
+  out->accounts.nonce_idx_in_txn = ULONG_MAX;
+  char const * keys = "ABCD";
+  for( ulong j=0UL; j<4UL; j++ ) {
+    fd_acc_t * acc = committable_acc+j;
+    memset( acc, 0, sizeof(fd_acc_t) );
+    memset( acc->pubkey, keys[j], 32UL );
+    memset( committable_data[j][0], 1, 4UL );
+    memset( committable_data[j][1], 1, 4UL );
+    acc->prior_data     = committable_data[j][0];
+    acc->data           = committable_data[j][1];
+    acc->prior_data_len = 4UL;
+    acc->data_len       = 4UL;
+    acc->prior_lamports = 1UL;
+    acc->lamports       = 1UL;
+    out->accounts.account    [ j ] = acc;
+    out->accounts.is_writable[ j ] = (uchar)(j!=1UL);
+  }
+  committable_acc[0].data_len = 3UL;             /* A: length changed */
+  committable_acc[1].data_len = 3UL;             /* B: not writable */
+  committable_data[2][1][3]   = 2;               /* C: data changed */
+
+  /* Before add_txn, as execle does */
+  FD_TEST( fd_pack_rebate_sum_mark_changed( sum, out )==0x5UL );
+  FD_TEST( sum->writer_cnt==2U );
+  FD_TEST( 0UL==fd_pack_rebate_sum_add_txn( sum, txnp, _alt, 1UL ) );
+  FD_TEST( sum->writer_cnt==4U );
+  ulong sz0 = fd_pack_rebate_sum_report( sum, report.rebate );
+  FD_TEST( report.rebate->writer_cnt==4U );
+  check_writer( report.rebate, "ABCD", 100UL );
+  committable_check( report.rebate, "AC" );
+  FD_TEST( !sum->writer_cnt );
+
+  /* After add_txn: the same rebate */
+  FD_TEST( 0UL==fd_pack_rebate_sum_add_txn( sum, txnp, _alt, 1UL ) );
+  fd_pack_rebate_sum_mark_changed( sum, out );
+  FD_TEST( sum->writer_cnt==4U );
+  FD_TEST( sz0==fd_pack_rebate_sum_report( sum, report.rebate ) );
+  check_writer( report.rebate, "ABCD", 100UL );
+  committable_check( report.rebate, "AC" );
+
+  /* The nonce account (here C) never counts as changed */
+  out->accounts.nonce_idx_in_txn = 2UL;
+  FD_TEST( fd_pack_rebate_sum_mark_changed( sum, out )==0x1UL );
+  FD_TEST( 0UL==fd_pack_rebate_sum_add_txn( sum, txnp, _alt, 1UL ) );
+  fd_pack_rebate_sum_report( sum, report.rebate );
+  check_writer( report.rebate, "ABCD", 100UL );
+  committable_check( report.rebate, "A" );
+  out->accounts.nonce_idx_in_txn = ULONG_MAX;
+
+  /* A failed transaction changes nothing */
+  out->err.txn_err = -1;
+  fd_pack_rebate_sum_mark_changed( sum, out );
+  FD_TEST( !sum->writer_cnt );
+  out->err.txn_err = 0;
+
+  /* Left without lamports: A, drained with its data, changed.  C,
+     created with data and left without lamports, and D, drained
+     without data, did not.  C created with lamports did. */
+  committable_acc[0].data_len = 4UL;
+  committable_acc[0].lamports = 0UL;
+  committable_data[2][1][3]   = 1;
+  committable_acc[2].prior_data     = NULL;
+  committable_acc[2].prior_data_len = 0UL;
+  committable_acc[2].prior_lamports = 0UL;
+  committable_acc[2].lamports       = 0UL;
+  committable_acc[3].prior_data_len = 0UL;
+  committable_acc[3].data_len       = 0UL;
+  committable_acc[3].lamports       = 0UL;
+  FD_TEST( fd_pack_rebate_sum_mark_changed( sum, out )==0x1UL );
+  committable_acc[2].lamports = 1UL;
+  FD_TEST( fd_pack_rebate_sum_mark_changed( sum, out )==0x5UL );
+
+  fd_pack_rebate_sum_clear( sum );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -109,13 +224,14 @@ main( int     argc,
   fd_pack_rebate_sum_t * sum = fd_pack_rebate_sum_join( fd_pack_rebate_sum_new( _sum, TEST_SEED ) );
 
   test_fixed_seed_collisions_are_distributed( sum );
+  test_mark_changed( sum );
 
   union{ fd_pack_rebate_t rebate[1]; uchar footprint[USHORT_MAX]; } report;
 
-  fd_txn_p_t microblock[MAX_TXN_PER_MICROBLOCK];
-  fd_acct_addr_t alt[MAX_TXN_PER_MICROBLOCK][MAX_TX_ACCOUNT_LOCKS];
-  fd_acct_addr_t const * _alt[ MAX_TXN_PER_MICROBLOCK ];
-  for( ulong i=0UL; i<MAX_TXN_PER_MICROBLOCK; i++ ) _alt[i] = alt[i];
+  fd_txn_p_t microblock[TEST_TXN_MAX];
+  fd_acct_addr_t alt[TEST_TXN_MAX][MAX_TX_ACCOUNT_LOCKS];
+  fd_acct_addr_t const * _alt[ TEST_TXN_MAX ];
+  for( ulong i=0UL; i<TEST_TXN_MAX; i++ ) _alt[i] = alt[i];
 
   fake_transaction( microblock+0, alt[0],   10000UL, SANITIZE | EXECUTE, "ABCD", "EF" );
   fake_transaction( microblock+1, alt[1], 1400000UL, SANITIZE,           "GH",   ""   );
@@ -133,6 +249,7 @@ main( int     argc,
   FD_TEST( report.rebate->ib_result            ==0         );
   FD_TEST( report.rebate->writer_cnt           ==13U       );
   FD_TEST( report.rebate->alloc_rebate         ==2222UL    );
+  FD_TEST( report.rebate->round_id             ==0U        );
   check_writer( report.rebate, "ABCDEF",   10000UL );
   check_writer( report.rebate, "GH",     1400000UL );
   check_writer( report.rebate, "JKLMN",  1400000UL );
@@ -206,6 +323,8 @@ main( int     argc,
   FD_TEST( SZ(0UL)==fd_pack_rebate_sum_report ( sum, report.rebate ) );
   FD_TEST( report.rebate->ib_result            ==-1  );
 
+  /* Fill the map to report capacity: each add_txn call below inserts
+     FD_PACK_REBATE_MAX_ENTRIES distinct writers. */
   for( ulong i=0UL; i<MAX_TXN_PER_MICROBLOCK; i++ ) {
     fd_txn_t * txn = TXN(microblock+i);
     txn->acct_addr_cnt                  = 0;

@@ -98,6 +98,7 @@ static inline void
 metrics_write( fd_bundle_tile_t * ctx ) {
   FD_MCNT_SET  ( BUNDLE, TXN_RX,                    ctx->metrics.txn_received_cnt              );
   FD_MCNT_SET  ( BUNDLE, BUNDLE_RX,                 ctx->metrics.bundle_received_cnt           );
+  FD_MCNT_SET  ( BUNDLE, BUNDLE_DISCARDED,          ctx->metrics.bundle_discarded_cnt          ); /* PEBBLE */
   FD_MCNT_SET  ( BUNDLE, STANDALONE_TXN_RX,         ctx->metrics.packet_received_cnt           );
   FD_MCNT_SET  ( BUNDLE, PROTOBUF_RX_BYTES,         ctx->metrics.proto_received_bytes          );
   FD_MCNT_SET  ( BUNDLE, PING_ACKED,                ctx->metrics.ping_ack_cnt                  );
@@ -207,17 +208,16 @@ during_frag( fd_bundle_tile_t * ctx,
              ulong              ctl    FD_PARAM_UNUSED ) {
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY_OUT ) ) {
-    if( FD_LIKELY( sig!=REPLAY_SIG_RESET && sig!=REPLAY_SIG_NEXT_LEADER ) ) return;
-    ulong want_sz = sig==REPLAY_SIG_RESET ? sizeof(fd_poh_reset_t) : sizeof(fd_replay_next_leader_t);
+    if( FD_LIKELY( sig!=REPLAY_SIG_BECAME_LEADER && sig!=REPLAY_SIG_NEXT_LEADER ) ) return;
+    ulong want_sz = sig==REPLAY_SIG_BECAME_LEADER ? sizeof(fd_became_leader_t) : sizeof(fd_replay_next_leader_t);
     if( FD_UNLIKELY( chunk<ctx->replay_in.chunk0 || chunk>ctx->replay_in.wmark || sz!=want_sz ) )
       FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->replay_in.chunk0, ctx->replay_in.wmark ));
 
-    if( sig==REPLAY_SIG_RESET ) {
-      /* An Alpenglow boot reset carries no next leader slot, keep the
-         one from the preceding next leader message. */
-      fd_poh_reset_t const * reset = fd_chunk_to_laddr_const( ctx->replay_in.mem, chunk );
-      ctx->next_leader_slot_staged = reset->next_leader_slot;
-      ctx->reset_slot_staged       = reset->completed_slot;
+    if( sig==REPLAY_SIG_BECAME_LEADER ) {
+      /* Becoming leader resets to the parent of the leader slot. */
+      fd_became_leader_t const * became_leader = fd_chunk_to_laddr_const( ctx->replay_in.mem, chunk );
+      ctx->next_leader_slot_staged = became_leader->slot;
+      ctx->reset_slot_staged       = became_leader->parent_slot;
     } else {
       fd_replay_next_leader_t const * next_leader = fd_chunk_to_laddr_const( ctx->replay_in.mem, chunk );
       ctx->next_leader_slot_staged = next_leader->next_leader_slot;
@@ -237,8 +237,7 @@ after_frag( fd_bundle_tile_t *  ctx,
             fd_stem_context_t * stem   FD_PARAM_UNUSED ) {
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY_OUT ) ) {
-    if( FD_LIKELY( sig!=REPLAY_SIG_RESET && sig!=REPLAY_SIG_NEXT_LEADER ) ) return;
-    if( FD_UNLIKELY( sig==REPLAY_SIG_RESET && ctx->next_leader_slot_staged==ULONG_MAX ) ) return;
+    if( FD_LIKELY( sig!=REPLAY_SIG_BECAME_LEADER && sig!=REPLAY_SIG_NEXT_LEADER ) ) return;
     ctx->next_leader_slot = ctx->next_leader_slot_staged;
     ctx->reset_slot       = ctx->reset_slot_staged;
   }
@@ -343,6 +342,20 @@ after_credit( fd_bundle_tile_t *  ctx,
       ctx->bundle_status_plugin = (uchar)ctx->bundle_status_recent;
       *charge_busy = 1;
     }
+  }
+
+  /* PEBBLE: forward the block builder info to pack */
+  if( FD_UNLIKELY( ctx->builder_info_dirty ) ) {
+    if( ctx->builder_out.mem ) {
+      fd_bundle_builder_info_t * info = fd_chunk_to_laddr( ctx->builder_out.mem, ctx->builder_out.chunk );
+      fd_memcpy( info->pubkey, ctx->builder_pubkey, 32UL );
+      info->commission = ctx->builder_commission;
+      ulong tspub = (ulong)fd_frag_meta_ts_comp( fd_tickcount() );
+      fd_stem_publish( stem, ctx->builder_out.idx, 0UL, ctx->builder_out.chunk, sizeof(fd_bundle_builder_info_t), 0UL, 0UL, tspub );
+      ctx->builder_out.chunk = fd_dcache_compact_next( ctx->builder_out.chunk, sizeof(fd_bundle_builder_info_t), ctx->builder_out.chunk0, ctx->builder_out.wmark );
+      *charge_busy = 1;
+    }
+    ctx->builder_info_dirty = 0;
   }
 }
 
@@ -608,6 +621,16 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->plugin_out = bundle_out_link( topo, &topo->links[ tile->out_link_id[ plugin_out_idx ] ], plugin_out_idx );
   } else {
     ctx->plugin_out = (fd_bundle_out_ctx_t){ .idx=ULONG_MAX };
+  }
+
+  /* PEBBLE: the link only exists with the pebble strategy, which
+     discards the bundles. */
+  ulong builder_out_idx = fd_topo_find_tile_out_link( topo, tile, "bundle_pack", tile->kind_id );
+  ctx->discard_bundles = builder_out_idx!=ULONG_MAX;
+  if( builder_out_idx!=ULONG_MAX ) {
+    ctx->builder_out = bundle_out_link( topo, &topo->links[ tile->out_link_id[ builder_out_idx ] ], builder_out_idx );
+  } else {
+    ctx->builder_out = (fd_bundle_out_ctx_t){ .idx=ULONG_MAX };
   }
 
   /* Set socket receive buffer size */

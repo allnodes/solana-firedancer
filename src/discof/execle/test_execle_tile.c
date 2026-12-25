@@ -101,6 +101,11 @@ test_topo_link( char const * name ) {
 
 static ulong * test_in_fseq[1]; /* the pack_execle in, link idx 0 */
 
+/* PEBBLE: see test_execle_tile_pebble.h */
+static int  test_pebble;
+static void test_pebble_topo   ( test_env_t * env, fd_topo_tile_t * topo_tile );
+static void test_pebble_trailer( fd_microblock_execle_trailer_t * trailer, ulong pack_txn_idx );
+
 static test_env_t *
 test_env_create( void ) {
   test_env_t * env = fd_wksp_alloc_laddr( mini->wksp, alignof(test_env_t), sizeof(test_env_t), TOPO_TAG );
@@ -151,6 +156,8 @@ test_env_create( void ) {
   FD_TEST( fd_fseq_new( busy_fseq_mem, 0UL ) );
   fd_topo_obj_t * busy_fseq_obj = test_topo_obj_laddr( topo, "fseq", "execle", busy_fseq_mem );
   FD_TEST( fd_pod_insertf_ulong( topo->props, busy_fseq_obj->id, "execle_busy.%lu", topo_tile->kind_id ) );
+
+  if( test_pebble ) test_pebble_topo( env, topo_tile );
 
   /* Back the pack_execle in's fseq the tile joins to return credits */
   void * in_fseq_mem = fd_wksp_alloc_laddr( env->mini->wksp, fd_fseq_align(), fd_fseq_footprint(), TOPO_TAG );
@@ -710,6 +717,7 @@ test_execle_run( test_env_t *     env,
     .pack_txn_idx   = pack_txn_idx,
     .is_bundle      = is_bundle,
   };
+  if( env->execle->rebate_out ) test_pebble_trailer( in_trailer, pack_txn_idx );
 
   ulong sig = fd_disco_poh_sig( bank->f.slot, POH_PKT_TYPE_MICROBLOCK, env->execle->kind_id );
   ulong sz  = txn_cnt*sizeof(fd_txn_e_t) + sizeof(fd_microblock_execle_trailer_t);
@@ -2168,6 +2176,8 @@ FD_UNIT_TEST( execle_cpi ) {
 
   test_env_destroy( env );
 }
+
+#include "test_execle_tile_pebble.h"
 
 int
 main( int     argc,

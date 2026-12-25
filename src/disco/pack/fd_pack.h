@@ -407,6 +407,8 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
       hash).
     * INSTR_ACCT_CNT: the transaction includes an instruction that
       references too many accounts.
+    * ONE_ROUND_WRITABLE, ROUND_WRITABLE: only fd_pebble returns them,
+      see fd_pebble_insert_txn_fini.
 
     NOTE: The corresponding enum in metrics.xml must be kept in sync
     with any changes to these return values. */
@@ -430,14 +432,16 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
 #define FD_PACK_INSERT_REJECT_ACCT_BLOCKLIST        (-14)
 #define FD_PACK_INSERT_REJECT_NONCE_CONFLICT        (-15)
 #define FD_PACK_INSERT_REJECT_INSTR_ACCT_CNT        (-16)
+#define FD_PACK_INSERT_REJECT_ONE_ROUND_WRITABLE    (-17) /* PEBBLE */
+#define FD_PACK_INSERT_REJECT_ROUND_WRITABLE        (-18) /* PEBBLE round marker */
 
 /* The FD_PACK_INSERT_{ACCEPT, REJECT}_* values defined above are in the
    range [-FD_PACK_INSERT_RETVAL_OFF,
    -FD_PACK_INSERT_RETVAL_OFF+FD_PACK_INSERT_RETVAL_CNT ) */
-#define FD_PACK_INSERT_RETVAL_OFF 16
-#define FD_PACK_INSERT_RETVAL_CNT 23
+#define FD_PACK_INSERT_RETVAL_OFF 18 /* PEBBLE: was 16 */
+#define FD_PACK_INSERT_RETVAL_CNT 25 /* PEBBLE: was 23 */
 
-FD_STATIC_ASSERT( FD_PACK_INSERT_REJECT_INSTR_ACCT_CNT>=-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
+FD_STATIC_ASSERT( FD_PACK_INSERT_REJECT_ROUND_WRITABLE>=-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
 FD_STATIC_ASSERT( FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_REPLACE<FD_PACK_INSERT_RETVAL_CNT-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
 
 /* fd_pack_insert_txn_{init,fini,cancel} execute the process of

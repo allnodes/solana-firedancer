@@ -30,6 +30,7 @@
 #include "../../disco/topo/fd_topob.h"
 #include "../../disco/topo/fd_cpu_topo.h"
 #include "../../disco/bundle/fd_bundle_tile.h"
+#include "../../disco/pack/fd_pebble.h"
 #include "../../tango/dcache/fd_dcache.h"
 #include "../../disco/diag/fd_diag_tile.h"
 #include "../../util/pod/fd_pod_format.h"
@@ -314,6 +315,11 @@ fd_topo_initialize( config_t * config ) {
   int rpc_enabled         = config->tiles.rpc.enabled;
   int telemetry_enabled   = config->telemetry && strcmp( config->tiles.event.url, "" );
   int leader_enabled      = !!config->firedancer.layout.enable_block_production;
+
+  /* PEBBLE: with the pebble strategy, execle gives pack its rebates
+     through execle_rebate (see below) instead of the execle_pack links */
+  int pebble              = config->tiles.pack.schedule_strategy_enum==FD_PACK_STRATEGY_PEBBLE;
+  int execle_pack_links   = config->tiles.pack.use_consumed_cus && !pebble;
   int rserve_enabled      = config->tiles.rserve.enabled;
   int efficient_mode      = !strcmp( config->firedancer.layout.mode, "efficient" );
   int failover_enabled    = 1;
@@ -404,7 +410,7 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_wksp( topo, "pack_poh"      );
     fd_topob_wksp( topo, "pack_execle"   );
     fd_topob_wksp( topo, "resolv_replay" );
-    if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
+    if( FD_LIKELY( execle_pack_links ) ) {
       fd_topob_wksp( topo, "execle_pack" );
     }
     fd_topob_wksp( topo, "execle_poh"    );
@@ -572,7 +578,7 @@ fd_topo_initialize( config_t * config ) {
     /**/                   fd_topob_link( topo, "pack_poh",      "pack_poh",      4096UL,                                   sizeof(fd_done_packing_t),     1UL );
     FOR(execle_tile_cnt)   fd_topob_link( topo, "execle_poh",    "execle_poh",    4096UL,                                   FD_EXECLE_POH_MTU,             1UL );
     FOR(execle_tile_cnt)   fd_topob_link( topo, "pack_execle",   "pack_execle",   128UL,                                     FD_PACK_EXECLE_MTU,           1UL ); /* execle returns credits per frag, so this can be shallow enough for pack to keep in cache */
-    if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
+    if( FD_LIKELY( execle_pack_links ) ) {
       FOR(execle_tile_cnt) fd_topob_link( topo, "execle_pack",   "execle_pack",   1024UL,                                   FD_PACK_REBATE_MAX_SZ,         1UL );
     }
     /**/                   fd_topob_link( topo, "poh_shred",     "poh_shred",     4096UL,                                   FD_POH_SHRED_MTU,              1UL );
@@ -679,7 +685,7 @@ fd_topo_initialize( config_t * config ) {
     FOR(verify_tile_cnt) fd_topob_tile( topo, "verify",  "verify",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,               0,               0 );
     /**/                 fd_topob_tile( topo, "dedup",   "dedup",   "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,               0,               0 );
     FOR(resolv_tile_cnt) fd_topob_tile( topo, "resolv",  "resolv",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,               0,               0 );
-    /**/                 fd_topob_tile( topo, "pack",    "pack",    "metric_in",  tile_to_cpu[ topo->tile_cnt ], config->tiles.bundle.enabled, 0, 0 );
+    /**/                 fd_topob_tile( topo, "pack",    "pack",    "metric_in",  tile_to_cpu[ topo->tile_cnt ], config->tiles.bundle.enabled || pebble, 0, 0 ); /* PEBBLE round marker: the identity pays for the round markers */
     FOR(execle_tile_cnt) fd_topob_tile( topo, "execle",  "execle",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,               0,               0 );
     /**/                 fd_topob_tile( topo, "motor",   "motor",   "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,               0,               0 );
   }
@@ -837,12 +843,12 @@ fd_topo_initialize( config_t * config ) {
     /**/                 fd_topob_tile_in(  topo, "pack",    0UL,          "metric_in", "replay_out",    0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
     FOR(execle_tile_cnt) fd_topob_tile_out(  topo, "pack",   0UL,                       "pack_execle",   i                                                  );
     /**/                 fd_topob_tile_out(  topo, "pack",   0UL,                       "pack_poh" ,     0UL                                                );
-    if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
+    if( FD_LIKELY( execle_pack_links ) ) {
       FOR(execle_tile_cnt) fd_topob_tile_in(  topo, "pack",  0UL,          "metric_in", "execle_pack",   i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
     }
     FOR(execle_tile_cnt) fd_topob_tile_in ( topo, "execle",  i,            "metric_in", "pack_execle",   i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
     FOR(execle_tile_cnt) fd_topob_tile_out( topo, "execle",  i,                         "execle_poh",    i                                                  );
-    if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
+    if( FD_LIKELY( execle_pack_links ) ) {
       FOR(execle_tile_cnt)fd_topob_tile_out(topo, "execle",  i,                         "execle_pack",   i                                                  );
     }
     FOR(execle_tile_cnt) fd_topob_tile_in ( topo, "motor",   0UL,          "metric_in", "execle_poh",    i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
@@ -887,6 +893,23 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_tile_out( topo, "sign",   0UL,              "sign_event", 0UL                                         );
   }
 
+  if( FD_UNLIKELY( pebble && leader_enabled && !config->tiles.bundle.enabled ) ) {
+    /* PEBBLE round marker: pack has the sign tile sign the round
+       markers over the links of the tip crank.  Without bundles they do
+       not exist yet, and pack_sign can be shallow: a marker is much
+       smaller than a crank and only one is in flight. */
+    /**/                 fd_topob_wksp( topo, "pack_sign" );
+    /**/                 fd_topob_wksp( topo, "sign_pack" );
+
+    /**/                 fd_topob_link( topo, "pack_sign",    "pack_sign",    128UL,                                    1232UL,                    1UL );
+    /**/                 fd_topob_link( topo, "sign_pack",    "sign_pack",    128UL,                                    64UL,                      1UL );
+
+    /**/                 fd_topob_tile_in(  topo, "sign",   0UL,           "metric_in", "pack_sign",      0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+    /**/                 fd_topob_tile_out( topo, "pack",   0UL,                        "pack_sign",      0UL                                                );
+    /**/                 fd_topob_tile_in(  topo, "pack",   0UL,           "metric_in", "sign_pack",      0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_UNPOLLED );
+    /**/                 fd_topob_tile_out( topo, "sign",   0UL,                        "sign_pack",      0UL                                                );
+  }
+
   if( FD_UNLIKELY( config->tiles.bundle.enabled ) ) {
     fd_topob_wksp( topo, "bundle_verif" );
     fd_topob_wksp( topo, "bundle_sign"  );
@@ -919,6 +942,16 @@ fd_topo_initialize( config_t * config ) {
     }
 
     if( leader_enabled ) fd_topob_tile_in(  topo, "bundle", 0UL,           "metric_in", "replay_slot",    0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+
+    if( FD_UNLIKELY( pebble && leader_enabled ) ) {
+      /* PEBBLE: the block builder info, for the tip crank.  The bundles,
+         which carry it with the other strategies, are discarded: the
+         bundle tile does so when it has this link. */
+      /**/               fd_topob_wksp( topo, "bundle_pack" );
+      /**/               fd_topob_link( topo, "bundle_pack",  "bundle_pack",  16UL,                                     sizeof(fd_bundle_builder_info_t), 1UL );
+      /**/               fd_topob_tile_out( topo, "bundle", 0UL,                        "bundle_pack",    0UL                                                );
+      /**/               fd_topob_tile_in(  topo, "pack",   0UL,           "metric_in", "bundle_pack",    0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+    }
 
     if( config->tiles.gui.enabled ) { /* GUI is the only consumer of bundle_status */
       fd_topob_wksp( topo, "bundle_status" );
@@ -1016,6 +1049,31 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_tile_uses( topo, pack_tile, busy_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
     fd_topob_tile_uses( topo, execle_tile, busy_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
     FD_TEST( fd_pod_insertf_ulong( topo->props, busy_obj->id, "execle_busy.%lu", i ) );
+  }
+
+  if( FD_UNLIKELY( pebble && leader_enabled ) ) {
+    fd_topo_tile_t * pack_tile = &topo->tiles[ fd_topo_find_tile( topo, "pack", 0UL ) ];
+
+    /* PEBBLE: execle writes the rebate of the microblock in this area
+       before it updates the busy fseq, so pack applies the rebate,
+       round-locks included, at the same time it unlocks the accounts
+       (see fd_pack_execle_rebate_t). */
+    for( ulong i=0UL; i<execle_tile_cnt; i++ ) {
+      fd_topo_obj_t * rebate_obj = fd_topob_obj( topo, "dcache", "execle_busy" );
+      FD_TEST( fd_pod_insertf_ulong( topo->props, sizeof(fd_pack_execle_rebate_t), "obj.%lu.data_sz", rebate_obj->id ) );
+      fd_topob_tile_uses( topo, pack_tile, rebate_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
+      fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i ) ], rebate_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+      FD_TEST( fd_pod_insertf_ulong( topo->props, rebate_obj->id, "execle_rebate.%lu", i ) );
+    }
+
+    /* PEBBLE: shred tile 0, which shreds all the leader batches, writes
+       to this fseq the round id of the last flush it sent out (see
+       FD_PACK_MSG_FLUSH).  Pack waits for it at the end of a round
+       before scheduling the next one. */
+    fd_topo_obj_t * flush_obj = fd_topob_obj( topo, "fseq", "execle_busy" );
+    fd_topob_tile_uses( topo, pack_tile, flush_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
+    fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "shred", 0UL ) ], flush_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, flush_obj->id, "shred_flush" ) );
   }
 
   /* Repair and shred share a secret they use to generate the nonces.
@@ -1391,6 +1449,9 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_tile_uses( topo, accdb_tile,  fseq_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
     FD_TEST( fd_pod_insertf_ulong( topo->props, fseq_obj->id, "accdb_epoch.snapzp.%lu", i ) );
   }
+  void fd_an_topo_build( fd_topo_t * topo, config_t const * config );
+  fd_an_topo_build( topo, config );
+
   if( snapmk_enabled ) {
     fd_topo_obj_t * fseq_obj = fd_topob_obj( topo, "fseq", "metric" );
     fd_topo_tile_t * snapmk_tile = &topo->tiles[ fd_topo_find_tile( topo, "snapmk", 0UL ) ];
@@ -1834,6 +1895,8 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->pack.bench_max_shreds_per_block    = config->development.bench.max_shreds_per_block;
     tile->pack.use_consumed_cus              = config->tiles.pack.use_consumed_cus;
     tile->pack.schedule_strategy             = config->tiles.pack.schedule_strategy_enum;
+    tile->pack.round_delay_us                = config->tiles.pack.round_delay_us;        /* PEBBLE */
+    tile->pack.round_max_duration_us         = config->tiles.pack.round_max_duration_us; /* PEBBLE */
     tile->pack.acct_blocklist_cnt            = config->tiles.pack.account_blocklist_cnt;
 
     for( ulong i=0UL; i<tile->pack.acct_blocklist_cnt; i++ ) {
@@ -1853,6 +1916,11 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
       fd_cstr_ncpy( tile->pack.bundle.vote_account_path, config->paths.vote_account, sizeof(tile->pack.bundle.vote_account_path) );
     } else {
       fd_memset( &tile->pack.bundle, '\0', sizeof(tile->pack.bundle) );
+    }
+    /* PEBBLE round marker: the identity pays for the round markers, with
+       or without bundles */
+    if( FD_UNLIKELY( tile->pack.schedule_strategy==FD_PACK_STRATEGY_PEBBLE ) ) {
+      fd_cstr_ncpy( tile->pack.bundle.identity_key_path, identity_key_path, sizeof(tile->pack.bundle.identity_key_path) );
     }
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "execle" ) ) ) {
@@ -2056,6 +2124,8 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     FD_CHECK_ERR( listen_port && listen_port<=USHORT_MAX,
                   "[snapshots.server.http_listen_port] must be in [1,65535]" );
     tile->snapsv.listen_port = (ushort)listen_port;
+
+  } else if( FD_UNLIKELY( !strcmp( tile->name, "anclnt" ) ) ) {
 
   } else {
     FD_LOG_ERR(( "unknown tile name `%s`", tile->name ));

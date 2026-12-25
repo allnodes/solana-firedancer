@@ -738,10 +738,12 @@ struct __attribute__((packed)) fd_gui_store_txn_start {
   ulong transaction_fee;
   ulong priority_fee;
   long  timestamp_arrival_nanos;
+  long  timestamp_first_seen_nanos; /* PEBBLE: used by the block explorer */
   long  microblock_start_ns;    /* absolute ns (begin tspub) */
   uint  compute_units_requested;
   uint  microblock_idx;
   uint  source_ipv4;
+  uint  pebble_round_id;        /* PEBBLE: round the txn was scheduled in, 0 if pre-executed. Used by the explorer. */
   uchar source_tpu;
   uchar flags;                  /* STARTED | FROM_BUNDLE */
 };
@@ -756,6 +758,7 @@ struct __attribute__((packed)) fd_gui_store_txn_end {
   long  microblock_end_ns;      /* absolute ns (end tspub) */
   fd_txn_ns_dt_t txn_ns_dt;     /* relative to microblock_start */
   ulong tips;
+  ulong changed_acct_mask;      /* PEBBLE: bit j set if account j's data changed. Used by the block explorer. */
   uint  compute_units_consumed;
   uint  bank_idx;
   uint  error_code;
@@ -1532,6 +1535,7 @@ fd_gui_microblock_execution_begin( fd_gui_t *   gui,
                                    ulong        txn_cnt,
                                    uint         microblock_idx,
                                    ulong        pack_txn_idx,
+                                   uint         pebble_round_id,
                                    ulong        bank_seq,
                                    long         now );
 
@@ -1546,6 +1550,7 @@ fd_gui_microblock_execution_end( fd_gui_t *     gui,
                                  fd_txn_ns_dt_t txn_ns_dt,
                                  long           exec_end_ticks,
                                  ulong          tips,
+                                 ulong          changed_acct_mask,
                                  ulong          bank_seq,
                                  long           now );
 

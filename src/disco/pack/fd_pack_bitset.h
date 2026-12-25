@@ -104,6 +104,10 @@
    temporaries are a bit of a pain.  All 4 sets should be of type T.
    Does not modify any of the input sets.
 
+   PEBBLE: FD_PACK_BITSET_INTERSECT_EXCEPT_EMPTY returns whether
+   (x & y) & ~z is empty.  All 3 sets should be of type T.  Does not
+   modify any of the input sets.
+
    FD_PACK_BITSET_ISNULL takes a set of type T and returns 1 if the set
    is empty/the null set and 0 if it has at least one element.
 
@@ -141,6 +145,12 @@
                                                             addr_bitset_intersect( __temp2, (x2), (y2) );                     \
                                                             addr_bitset_is_null( __temp1 ) && addr_bitset_is_null( __temp2 ); \
                                                           }))
+#  define FD_PACK_BITSET_INTERSECT_EXCEPT_EMPTY(x, y, z) (__extension__({                                   \
+                                                            addr_bitset_t __temp[ addr_bitset_word_cnt ]; \
+                                                            addr_bitset_intersect( __temp, (x), (y) );    \
+                                                            addr_bitset_subtract( __temp, __temp, (z) );  \
+                                                            addr_bitset_is_null( __temp );                \
+                                                          }))
 #  define FD_PACK_BITSET_ISNULL(set)    addr_bitset_is_null( set )
 
 #  define FD_PACK_BITSET_COPY(dest, src) addr_bitset_copy( dest, src )
@@ -172,6 +182,10 @@
                                                              wv_t _temp = wv_or( wv_and( x1, y1 ), wv_and( x2, y2 ) ); \
                                                              _mm256_testz_si256( _temp, _temp );                       \
                                                           }))
+#  define FD_PACK_BITSET_INTERSECT_EXCEPT_EMPTY(x, y, z) (__extension__({                                 \
+                                                            wv_t _temp = wv_andnot( z, wv_and( x, y ) ); \
+                                                            _mm256_testz_si256( _temp, _temp );          \
+                                                          }))
 #  define FD_PACK_BITSET_ISNULL(set)      _mm256_testz_si256( set, set )
 #  define FD_PACK_BITSET_COPY(dest, src) dest=src
 
@@ -199,6 +213,10 @@
 #  define FD_PACK_BITSET_INTERSECT4_EMPTY(x1, x2, y1, y2) (__extension__({                                                 \
                                                              wwv_t _temp = wwv_or( wwv_and( x1, y1 ), wwv_and( x2, y2 ) ); \
                                                              _mm512_test_epi64_mask( _temp, _temp )==0;                    \
+                                                          }))
+#  define FD_PACK_BITSET_INTERSECT_EXCEPT_EMPTY(x, y, z) (__extension__({                                     \
+                                                            wwv_t _temp = wwv_andnot( z, wwv_and( x, y ) ); \
+                                                            _mm512_test_epi64_mask( _temp, _temp )==0;      \
                                                           }))
 #  define FD_PACK_BITSET_ISNULL(set) (0==_mm512_test_epi64_mask( set, set ))
 #  define FD_PACK_BITSET_COPY(dest, src) dest=src

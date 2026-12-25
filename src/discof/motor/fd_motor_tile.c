@@ -69,17 +69,33 @@ struct fd_motor_tile {
   ulong     parent_slot;
   fd_hash_t parent_cmr; /* required by shred to produce chained merkle shreds */
   fd_hash_t parent_dmr;
-  fd_hash_t parent_alpentick;
 
   /* Inherited from fd_poh_tile.c */
 
   fd_hash_t poh_hash;
 
-  uint expect_pack_idx; /* see long comment in fd_poh_tile */
+  /* Frags processed from each execle_poh / pack_poh link */
+  fd_pack_vclock_t seen;
+  ulong            execle_cnt;
+  /* execle index of each execle_poh input */
+  ulong            in_execle[ 64 ];
 
   fd_leader_txn_timing_table_t * timing_tables; /* per-transaction leader timings for the GUI, read by replay */
   ulong                          timing_table_idx;
   ulong                          timing_table_max; /* records per table */
+
+  /* PEBBLE: round_id is the round of the last microblock received
+     from a round, 0 if none yet, and round_cnt the number of its
+     microblocks received.  Rounds don't interleave: the next one only
+     starts once every execle is idle, so its microblocks come after
+     all of the previous one's (see fd_pack_vclock_t).  When pack asks
+     for the flush of a round motor did not fully receive yet,
+     flush_round_id and flush_cnt are that round and its microblock
+     count. */
+  uint round_id;
+  uint round_cnt;
+  uint flush_round_id;
+  uint flush_cnt;
 
   fd_startup_gate_t startup_gate[1];
 
@@ -173,15 +189,21 @@ prepare_alpentick( fd_motor_tile_t * ctx ) {
   return sizeof(fd_entry_batch_header_t);
 }
 
+/* PEBBLE: round_id is 0 if the shreds must not be flushed yet, or a
+   round id (see FD_PACK_MSG_FLUSH) that shred forwards to pack once it
+   sent the batch.
+   payload_sz can be 0 only for a flush request. */
 static void
 publish_shred( fd_motor_tile_t *   ctx,
                fd_stem_context_t * stem,
                ulong               payload_sz,
-               int                 block_complete ) {
+               int                 block_complete,
+               uint                round_id ) {
   fd_entry_batch_meta_t * meta = fd_chunk_to_laddr( ctx->shred_out->mem, ctx->shred_out->chunk );
   meta->parent_offset          = ctx->slot - ctx->parent_slot;
   meta->reference_tick         = 0UL; /* Alpenglow blocks have no tick schedule */
   meta->block_complete         = block_complete;
+  meta->round_id               = round_id; /* PEBBLE */
 
   memcpy( meta->parent_block_id, ctx->parent_cmr.uc, sizeof(fd_hash_t) );
   meta->parent_block_id_valid = 1;
@@ -197,8 +219,11 @@ static void
 init_block( fd_motor_tile_t *          ctx,
             fd_stem_context_t *        stem,
             fd_became_leader_t const * became_leader ) {
-  ctx->slot     = became_leader->slot;
-  ctx->poh_hash = ctx->parent_alpentick;
+  ctx->slot        = became_leader->slot;
+  ctx->parent_slot = became_leader->parent_slot;
+  ctx->parent_cmr  = became_leader->parent_cmr;
+  ctx->parent_dmr  = became_leader->parent_dmr;
+  ctx->poh_hash    = became_leader->parent_blockhash;
 
   if( FD_LIKELY( ctx->timing_tables ) ) {
     ctx->timing_table_idx ^= 1UL;
@@ -207,15 +232,15 @@ init_block( fd_motor_tile_t *          ctx,
     table->cnt  = 0UL;
   }
 
-  publish_shred( ctx, stem, prepare_header( ctx ), -1 );
+  publish_shred( ctx, stem, prepare_header( ctx ), -1, 0U );
 }
 
 static void
 fini_block( fd_motor_tile_t *                 ctx,
             fd_stem_context_t *               stem,
             fd_replay_leader_footer_t const * footer ) {
-  publish_shred( ctx, stem, prepare_footer( ctx, footer ), -1 );
-  publish_shred( ctx, stem, prepare_alpentick( ctx ), 1 );
+  publish_shred( ctx, stem, prepare_footer( ctx, footer ), -1, 0U );
+  publish_shred( ctx, stem, prepare_alpentick( ctx ), 1, 0U );
 }
 
 static void
@@ -301,11 +326,13 @@ before_frag( fd_motor_tile_t * ctx,
              ulong             seq FD_PARAM_UNUSED,
              ulong             sig ) {
   switch( ctx->in_kind[ in_idx ] ) {
-  case IN_KIND_REPLAY: return !( sig==REPLAY_SIG_RESET         ||
-                                 sig==REPLAY_SIG_BECAME_LEADER ||
+  case IN_KIND_REPLAY: return !( sig==REPLAY_SIG_BECAME_LEADER ||
                                  sig==REPLAY_SIG_LEADER_FOOTER );
   case IN_KIND_PACK:
-    if( FD_UNLIKELY( sig==FD_PACK_MSG_DONE_DRAINING || sig==FD_PACK_MSG_REDUCE_MB_BOUND ) ) return 1;
+    if( FD_UNLIKELY( sig==FD_PACK_MSG_DONE_DRAINING ) ) return 1;
+    /* PEBBLE: a flush request is for a round, not a slot: it only waits
+       for the first leader notice, as everything does. */
+    if( FD_UNLIKELY( fd_pack_msg_is_flush( sig ) ) ) return FD_UNLIKELY( ctx->slot==ULONG_MAX ) ? -1 : 0;
     __attribute__((fallthrough));
   case IN_KIND_EXECLE: {
     ulong slot = fd_disco_execle_sig_slot( sig );
@@ -337,11 +364,35 @@ returnable_frag( fd_motor_tile_t *   ctx,
   if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>ctx->in[ in_idx ].mtu ) )
     FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
 
+  /* PEBBLE: pack asks to flush the shreds after the last microblock of
+     a round.  If we already received it, or moved on to a later round
+     (pack stopped waiting for this flush, see FLUSH_ACK_TIMEOUT_NS), we
+     send a bare flush request to shred now, otherwise we will request
+     the flush with that microblock. */
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_PACK && fd_pack_msg_is_flush( sig ) ) ) {
+    fd_pack_flush_t const * flush = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
+    FD_TEST( sz==sizeof(fd_pack_flush_t) && flush->round_id && flush->cnt );
+    if( ( flush->round_id==ctx->round_id && flush->cnt<=ctx->round_cnt ) ||
+        ( ctx->round_id && fd_pack_round_before( flush->round_id, ctx->round_id ) ) ) {
+      publish_shred( ctx, stem, 0UL, 0, flush->round_id );
+    } else {
+      ctx->flush_round_id = flush->round_id;
+      ctx->flush_cnt      = flush->cnt;
+    }
+    return 0;
+  }
+
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EXECLE || ctx->in_kind[ in_idx ]==IN_KIND_PACK ) ) {
-    uint pack_idx = (uint)fd_disco_execle_sig_pack_idx( sig );
-    if( FD_UNLIKELY( ((int)(pack_idx-ctx->expect_pack_idx))<0L ) ) FD_LOG_ERR(( "received out of order pack_idx %u (expecting %u)", pack_idx, ctx->expect_pack_idx ));
-    if( FD_UNLIKELY( pack_idx!=ctx->expect_pack_idx ) ) return 1;
-    ctx->expect_pack_idx++;
+    uchar const *          msg = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
+    if( ctx->in_kind[ in_idx ]==IN_KIND_PACK ) {
+      FD_TEST( sz==sizeof(fd_done_packing_t) );
+      uint pack_idx = (uint)fd_disco_execle_sig_pack_idx( sig );
+      if( FD_UNLIKELY( !fd_pack_vclock_admit_done_packing( &ctx->seen, pack_idx, ctx->execle_cnt ) ) ) return 1;
+    } else {
+      FD_TEST( sz>=sizeof(fd_microblock_trailer_t) );
+      fd_microblock_trailer_t const * trailer = (fd_microblock_trailer_t const *)( msg+sz-sizeof(fd_microblock_trailer_t) );
+      if( FD_UNLIKELY( !fd_pack_vclock_admit( &ctx->seen, &trailer->deps, ctx->in_execle[ in_idx ], ctx->execle_cnt ) ) ) return 1;
+    }
     if( FD_UNLIKELY( fd_disco_execle_sig_slot( sig )<ctx->slot ) ) return 0;
   }
 
@@ -353,12 +404,6 @@ returnable_frag( fd_motor_tile_t *   ctx,
       } else if( FD_UNLIKELY( sig==REPLAY_SIG_LEADER_FOOTER ) ) {
         fd_replay_leader_footer_t const * footer = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
         fini_block( ctx, stem, footer );
-      } else if( FD_LIKELY( sig==REPLAY_SIG_RESET ) ) {
-        fd_poh_reset_t const * reset = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
-        ctx->parent_slot = reset->completed_slot;
-        memcpy( ctx->parent_cmr.uc,       reset->completed_cmr,       sizeof(fd_hash_t) );
-        memcpy( ctx->parent_dmr.uc,       reset->completed_dmr,       sizeof(fd_hash_t) );
-        memcpy( ctx->parent_alpentick.uc, reset->completed_blockhash, sizeof(fd_hash_t) );
       }
       break;
     }
@@ -372,8 +417,23 @@ returnable_frag( fd_motor_tile_t *   ctx,
       ulong txn_cnt = (sz-sizeof(fd_microblock_trailer_t))/sizeof(fd_txn_p_t);
       fd_txn_p_t const * txns = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
       fd_microblock_trailer_t const * trailer = fd_type_pun_const( (uchar const *)txns+sz-sizeof(fd_microblock_trailer_t) );
+      /* PEBBLE: count the microblocks of a round.  If this is the last
+         one of a round pack asked to flush, request the flush, even if
+         no transaction executed successfully. */
+      uint flush_round_id = 0U;
+      if( FD_UNLIKELY( trailer->round_id ) ) {
+        if( FD_UNLIKELY( trailer->round_id!=ctx->round_id ) ) {
+          ctx->round_id  = trailer->round_id;
+          ctx->round_cnt = 0U;
+        }
+        ctx->round_cnt++;
+        if( FD_UNLIKELY( ctx->round_id==ctx->flush_round_id && ctx->round_cnt==ctx->flush_cnt ) ) {
+          flush_round_id      = ctx->round_id;
+          ctx->flush_round_id = 0U;
+        }
+      }
       ulong payload_sz = prepare_entry( ctx, trailer, txn_cnt, txns );
-      if( FD_LIKELY( payload_sz ) ) publish_shred( ctx, stem, payload_sz, 0 );
+      if( FD_LIKELY( payload_sz || flush_round_id ) ) publish_shred( ctx, stem, payload_sz, 0, flush_round_id );
       break;
     }
     default: {
@@ -393,8 +453,14 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_motor_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_motor_tile_t ), sizeof( fd_motor_tile_t ) );
 
-  ctx->expect_pack_idx = 0U;
-  ctx->slot            = ULONG_MAX;
+  fd_memset( &ctx->seen, 0, sizeof(fd_pack_vclock_t) );
+  ctx->execle_cnt = 0UL;
+  ctx->slot       = ULONG_MAX;
+
+  ctx->round_id       = 0U; /* PEBBLE */
+  ctx->round_cnt      = 0U;
+  ctx->flush_round_id = 0U;
+  ctx->flush_cnt      = 0U;
 
   FD_CHECK_ERR( tile->in_cnt<=sizeof(ctx->in)/sizeof(ctx->in[0]), "too many input links" );
 
@@ -411,6 +477,12 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( !strcmp( link->name, "pack_poh"   ) ) ctx->in_kind[ i ] = IN_KIND_PACK;
     else if( !strcmp( link->name, "execle_poh" ) ) ctx->in_kind[ i ] = IN_KIND_EXECLE;
     else FD_LOG_ERR(( "unexpected input link name %s", link->name ));
+
+    if( ctx->in_kind[ i ]==IN_KIND_EXECLE ) {
+      FD_TEST( link->kind_id<FD_PACK_MAX_EXECLE_TILES );
+      ctx->in_execle[ i ] = link->kind_id;
+      ctx->execle_cnt  = fd_ulong_max( ctx->execle_cnt, link->kind_id+1UL );
+    }
   }
 
   *ctx->replay_out = out1( topo, tile, "poh_replay" );

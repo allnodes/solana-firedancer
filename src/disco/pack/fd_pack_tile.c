@@ -294,21 +294,6 @@ typedef struct {
   long  auction_spacing_tick;
   long  auction_interval_tick;
 
-  /* The current dynamic upper bound on total microblocks for this slot.
-     Monotonically decreasing over the slot lifetime. */
-  ulong slot_dynamic_max_microblocks;
-
-  /* PoH mixin positions per tick (0 when PoH has no hash budget) and
-     tick length for the leader slot, the rate at which PoH can absorb
-     microblocks. */
-  ulong slot_mixin_per_tick;
-  ulong slot_tick_duration_ns;
-
-  /* Set by during_housekeeping when the dynamic bound drops below
-     slot_max_microblocks.  Consumed by after_credit which publishes
-     the updated bound to POH over the pack_poh link. */
-  int pending_reduce_mb_bound;
-
   /* pacer is used for pacing CUs through the slot, i.e. deciding when
      to schedule a microblock given the number of CUs that have been
      consumed so far.  It is an opaque pacing object, initialized when
@@ -342,6 +327,10 @@ typedef struct {
   /* execle_ready_at[x] means don't check execle x until tickcount is at
      least execle_ready_at[x]. */
   long     execle_ready_at[ FD_PACK_MAX_EXECLE_TILES  ];
+  /* execle_sent[x] counts the microblocks we sent to execle x */
+  uint     execle_sent    [ FD_PACK_MAX_EXECLE_TILES ];
+  /* The number of done_packing messages we published */
+  uint     done_packing_cnt;
 
   fd_pack_out_ctx_t execle_out[ FD_PACK_MAX_EXECLE_TILES ];
   fd_pack_out_ctx_t poh_out;
@@ -544,49 +533,6 @@ metrics_write( fd_pack_ctx_t * ctx ) {
   fd_pack_metrics_write( ctx->pack );
 }
 
-/* compute_dynamic_max_microblocks: Computes the upper bound on total
-   microblocks based on remaining time, bank count and PoH hash rate.
-
-   The basic idea here is that if there is 1ms left in the slot, we
-   don't expect to schedule 130k microblocks.  We can reduce our
-   remaining budget which allows POH to advance hashing a bit further
-   and avoid having to do a lot of hashing after the slot ends.
-
-   The fastest we can execute a transaction is about 1us.  With n
-   execle tiles, that means we can execute at most n txn/us.  If we have
-   k ms left in the block, only reserve up to k*n*1000 microblocks.
-
-   PoH mixes each microblock into one hash position and has
-   hashcnt_per_tick-1 of them per tick, so with k ns left it can absorb
-   at most k*(hashcnt_per_tick-1)/tick_duration_ns more microblocks.
-   Bounding by that keeps PoH on its wall clock schedule however large
-   the slot maximum is: the reserve tracks the time left instead of
-   piling up as a hash wall at the end of the slot. */
-
-static inline ulong
-compute_dynamic_max_microblocks( fd_pack_ctx_t * ctx ) {
-  long  now = fd_clock_tile_now( ctx->clock );
-  long  end = ctx->slot_end_ns;
-
-  /* If the slot has ended, don't reserve any more microblocks. */
-  if( FD_UNLIKELY( now>=end ) ) return ctx->slot_microblock_cnt;
-
-  /* remaining_ns * n / 1000 = (remaining_ns/1e6 ms) * n * 1000.
-
-     Overflow: remaining_ns is at most ~4e8, n at most 64 and
-     mixin_per_tick at most 62,499 (FD_RUNTIME_MAX_HASHES_PER_TICK), so
-     the products are < 3e13. */
-
-  ulong remaining_ns = (ulong)(end - now);
-  ulong n            = ctx->execle_cnt;
-  ulong cnt          = ctx->slot_microblock_cnt;
-  ulong R            = ctx->slot_max_microblocks - cnt;
-  ulong can_execute  = remaining_ns * n / 1000UL;
-  ulong can_mixin    = fd_ulong_if( !!ctx->slot_mixin_per_tick, remaining_ns * ctx->slot_mixin_per_tick / ctx->slot_tick_duration_ns, ULONG_MAX );
-
-  return cnt + fd_ulong_min( R, fd_ulong_min( can_execute, can_mixin ) );
-}
-
 static inline void
 during_housekeeping( fd_pack_ctx_t * ctx ) {
   if( FD_UNLIKELY( fd_clock_tile_recal_due( ctx->clock ) ) ) {
@@ -596,33 +542,6 @@ during_housekeeping( fd_pack_ctx_t * ctx ) {
   if( FD_UNLIKELY( ctx->crank->enabled && fd_keyswitch_state_query( ctx->crank->keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
     fd_memcpy( ctx->crank->identity_pubkey, ctx->crank->keyswitch->bytes, 32UL );
     fd_keyswitch_state( ctx->crank->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
-  }
-
-  if( FD_LIKELY( ctx->leader_slot!=ULONG_MAX && ctx->slot_mixin_per_tick ) ) {
-    ulong raw = compute_dynamic_max_microblocks( ctx );
-    ulong prev = ctx->slot_dynamic_max_microblocks;
-
-    /* Enforce monotonically decreasing. This ensures pack's bound is
-       always smaller than POH's.  */
-    ctx->slot_dynamic_max_microblocks = fd_ulong_min( raw, prev );
-
-    /* If the bound decreased, we must update pack's internal scheduling
-       limit.  Otherwise, pack could schedule a microblock that exceeds
-       the remaining capacity from the tile's and poh's perspectives
-       (e.g. pack might produce a 5-transaction microblock when only 4
-       microblocks worth of space remain). */
-    if( FD_UNLIKELY( ctx->slot_dynamic_max_microblocks < prev ) ) {
-      fd_pack_limits_t limits[1];
-      limits->max_cost_per_block           = ctx->limits.slot_max_cost;
-      limits->max_data_bytes_per_block     = ctx->slot_max_data;
-      limits->max_microblocks_per_block    = ctx->slot_dynamic_max_microblocks;
-      limits->max_write_cost_per_acct      = ctx->limits.slot_max_write_cost_per_acct;
-      limits->max_txn_per_microblock       = ULONG_MAX; /* unused */
-      limits->max_allocated_data_per_block = ctx->limits.slot_max_allocated_data_per_block;
-      fd_pack_set_block_limits( ctx->pack, limits );
-
-      ctx->pending_reduce_mb_bound = 1; /* publish bound decrease */
-    }
   }
 }
 
@@ -774,6 +693,7 @@ after_credit( fd_pack_ctx_t *     ctx,
     fd_stem_publish( stem, ctx->poh_out.out_idx, fd_disco_execle_sig( ctx->leader_slot, ctx->pack_idx ), ctx->poh_out.chunk, sizeof(fd_done_packing_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
     ctx->poh_out.chunk = fd_dcache_compact_next( ctx->poh_out.chunk, sizeof(fd_done_packing_t), ctx->poh_out.chunk0, ctx->poh_out.wmark );
     ctx->pack_idx++;
+    ctx->done_packing_cnt++;
 
     auction_end( ctx, now, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_SLOT_END_IDX );
     ctx->drain_execle        = 1;
@@ -820,18 +740,8 @@ after_credit( fd_pack_ctx_t *     ctx,
     }
   }
 
-  if( FD_UNLIKELY( ctx->pending_reduce_mb_bound ) ) {
-    ctx->pending_reduce_mb_bound = 0;
-    ulong * dst = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
-    *dst = ctx->slot_dynamic_max_microblocks;
-    fd_stem_publish( stem, ctx->poh_out.out_idx, FD_PACK_MSG_REDUCE_MB_BOUND, ctx->poh_out.chunk, sizeof(ulong), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
-    ctx->poh_out.chunk = fd_dcache_compact_next( ctx->poh_out.chunk, sizeof(ulong), ctx->poh_out.chunk0, ctx->poh_out.wmark );
-    *charge_busy = 1;
-    return;
-  }
-
   /* Have I sent the max allowed microblocks? Nothing to do. */
-  if( FD_UNLIKELY( ctx->slot_microblock_cnt>=ctx->slot_dynamic_max_microblocks ) ) return;
+  if( FD_UNLIKELY( ctx->slot_microblock_cnt>=ctx->slot_max_microblocks ) ) return;
 
   int any_ready     = 0;
   int any_scheduled = 0;
@@ -963,6 +873,13 @@ after_credit( fd_pack_ctx_t *     ctx,
       trailer->pack_idx = ctx->pack_idx;
       trailer->pack_txn_idx = ctx->pack_txn_cnt;
       trailer->is_bundle = !!(microblock_dst->txnp->flags & FD_TXN_P_FLAGS_BUNDLE);
+      /* Depending on every frag sent before keeps the block in pack_idx
+         order.  The pebble strategy relaxes it (see fd_pebble_tile.c). */
+      trailer->deps.done_packing = ctx->done_packing_cnt;
+      for( ulong j=0UL; j<ctx->execle_cnt; j++ ) trailer->deps.execle[ j ] = ctx->execle_sent[ j ];
+      trailer->round_id     = 0U; /* no Pebble rounds */
+      trailer->preexec      = 0;
+      trailer->round_marker = 0;
 
       /* When sending MAX_TXN_PER_MICROBLOCK transactions as fd_txn_e_t
          to execle, there must be room for the trailer at the end. */
@@ -974,6 +891,7 @@ after_credit( fd_pack_ctx_t *     ctx,
       execle_out->chunk = fd_dcache_compact_next( execle_out->chunk, msg_sz+sizeof(fd_microblock_execle_trailer_t), execle_out->chunk0, execle_out->wmark );
       ctx->slot_microblock_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 1UL );
       ctx->pack_idx += fd_uint_if( trailer->is_bundle, (uint)schedule_cnt, 1U );
+      ctx->execle_sent[ i ] += fd_uint_if( trailer->is_bundle, (uint)schedule_cnt, 1U );
       ctx->pack_txn_cnt += schedule_cnt;
       ctx->slot_bundle_txn_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 0UL );
 
@@ -998,7 +916,7 @@ after_credit( fd_pack_ctx_t *     ctx,
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_TRANSACTIONS, fd_pack_avail_txn_cnt( ctx->pack )>0 );
 
   /* Did we send the maximum allowed microblocks? Then end the slot. */
-  if( FD_UNLIKELY( ctx->slot_microblock_cnt==ctx->slot_dynamic_max_microblocks )) {
+  if( FD_UNLIKELY( ctx->slot_microblock_cnt==ctx->slot_max_microblocks )) {
     *charge_busy = 1;
 
     update_metric_state( ctx, now, FD_PACK_METRIC_STATE_LEADER,       0 );
@@ -1019,6 +937,7 @@ after_credit( fd_pack_ctx_t *     ctx,
     fd_stem_publish( stem, ctx->poh_out.out_idx, fd_disco_execle_sig( ctx->leader_slot, ctx->pack_idx ), ctx->poh_out.chunk, sizeof(fd_done_packing_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
     ctx->poh_out.chunk = fd_dcache_compact_next( ctx->poh_out.chunk, sizeof(fd_done_packing_t), ctx->poh_out.chunk0, ctx->poh_out.wmark );
     ctx->pack_idx++;
+    ctx->done_packing_cnt++;
 
     auction_end( ctx, now, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_SLOT_END_IDX );
     ctx->drain_execle        = 1;
@@ -1192,30 +1111,6 @@ after_frag( fd_pack_ctx_t *     ctx,
         FD_MCNT_INC( PACK, TXN_DROPPED_ALREADY_EXECUTED, deleted );
         update_metric_state( ctx, now, FD_PACK_METRIC_STATE_TRANSACTIONS, fd_pack_avail_txn_cnt( ctx->pack )>0 );
       }
-      if( FD_UNLIKELY( sig==REPLAY_SIG_RESET && ctx->leader_slot!=ULONG_MAX ) ) {
-        fd_done_packing_t * done_packing = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
-        get_done_packing( ctx, done_packing, FD_PACK_END_SLOT_REASON_ABANDONED );
-        log_end_block_metrics( ctx, now, "reset", done_packing->limits_usage->block_cost );
-        fd_pack_end_block( ctx->pack );
-        fd_pack_get_top_writers( ctx->pack, done_packing->limits_usage->top_writers );
-
-        metrics_write( ctx ); /* final for the slot before poh ends it */
-        fd_stem_publish( stem, ctx->poh_out.out_idx, fd_disco_execle_sig( ctx->leader_slot, ctx->pack_idx ), ctx->poh_out.chunk, sizeof(fd_done_packing_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
-        ctx->poh_out.chunk = fd_dcache_compact_next( ctx->poh_out.chunk, sizeof(fd_done_packing_t), ctx->poh_out.chunk0, ctx->poh_out.wmark );
-        ctx->pack_idx++;
-
-        FD_LOG_WARNING(( "consensus reset while packing for slot %lu, ending block early", ctx->leader_slot ));
-        auction_end( ctx, now, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_SLOT_END_IDX );
-        ctx->drain_execle        = 1;
-        ctx->leader_slot         = ULONG_MAX;
-        ctx->slot_microblock_cnt = 0UL;
-        remove_ib( ctx );
-
-        update_metric_state( ctx, now, FD_PACK_METRIC_STATE_LEADER,       0 );
-        update_metric_state( ctx, now, FD_PACK_METRIC_STATE_EXECLES,      0 );
-        update_metric_state( ctx, now, FD_PACK_METRIC_STATE_MICROBLOCKS,  0 );
-        return;
-      }
       if( FD_UNLIKELY( sig!=REPLAY_SIG_BECAME_LEADER ) ) return;
       leader_slot = ctx->_became_leader->slot;
 
@@ -1231,24 +1126,9 @@ after_frag( fd_pack_ctx_t *     ctx,
     long now_ticks = fd_tickcount();
     long now_ns    = fd_log_wallclock();
 
-    if( FD_UNLIKELY( ctx->leader_slot!=ULONG_MAX ) ) {
-      fd_done_packing_t * done_packing = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
-      get_done_packing( ctx, done_packing, FD_PACK_END_SLOT_REASON_ABANDONED );
-      log_end_block_metrics( ctx, now_ticks, "switch", done_packing->limits_usage->block_cost );
-      fd_pack_end_block( ctx->pack );
-      fd_pack_get_top_writers( ctx->pack, done_packing->limits_usage->top_writers );
-
-      metrics_write( ctx ); /* final for the slot before poh ends it */
-      fd_stem_publish( stem, ctx->poh_out.out_idx, fd_disco_execle_sig( ctx->leader_slot, ctx->pack_idx ), ctx->poh_out.chunk, sizeof(fd_done_packing_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
-      ctx->poh_out.chunk = fd_dcache_compact_next( ctx->poh_out.chunk, sizeof(fd_done_packing_t), ctx->poh_out.chunk0, ctx->poh_out.wmark );
-      ctx->pack_idx++;
-
-      FD_LOG_WARNING(( "switching to slot %lu while packing for slot %lu. Draining execle tiles.", leader_slot, ctx->leader_slot ));
-      ctx->drain_execle        = 1;
-      ctx->leader_slot         = ULONG_MAX;
-      ctx->slot_microblock_cnt = 0UL;
-      remove_ib( ctx );
-    }
+    /* Replay sends the next became leader only once the previous leader
+       slot ended, which pack's done packing starts. */
+    if( FD_UNLIKELY( ctx->leader_slot!=ULONG_MAX ) ) FD_LOG_CRIT(( "invariant violation: became leader for slot %lu while packing for slot %lu", leader_slot, ctx->leader_slot ));
     ctx->leader_slot = leader_slot;
     ulong slots_left = 3UL - (leader_slot%4UL);
     long  slot_ns    = (long)( ctx->_became_leader->ticks_per_slot*ctx->_became_leader->tick_duration_ns );
@@ -1268,15 +1148,14 @@ after_frag( fd_pack_ctx_t *     ctx,
     /* Cap pack's entry bytes at the worst case: how many entry bytes
        fit in max_shred_idx given our shredding.  We fill a batch until
        the next microblock would not fit in two FEC sets, then pad out
-       that batch.  Empty ticks are subtracted below. */
+       that batch.  An Alpenglow block has no tick entries besides the
+       closing alpentick, which the end of block reserve covers. */
     ulong shreds            = fd_ulong_min( fd_ulong_max( ctx->_became_leader->limits.slot_max_data_shreds, ctx->bench_max_shreds_per_block ),
                                             ctx->max_shreds_per_block );
     ulong max_microblock_sz = sizeof(fd_entry_batch_header_t) + EFFECTIVE_TXN_PER_MICROBLOCK*FD_TPU_MTU;
     ulong base_max_data     = fd_shred_batch_pack_data_max( shreds, max_microblock_sz );
     FD_TEST( base_max_data );
-    /* Reserve some space in the block for ticks */
-    ctx->slot_max_data        = base_max_data
-                                      - 48UL*(ctx->_became_leader->ticks_per_slot+ctx->_became_leader->total_skipped_ticks);
+    ctx->slot_max_data        = base_max_data;
 
     ctx->limits.slot_max_cost                     = ctx->_became_leader->limits.slot_max_cost;
     ctx->limits.slot_max_write_cost_per_acct      = ctx->_became_leader->limits.slot_max_write_cost_per_acct;
@@ -1312,10 +1191,6 @@ after_frag( fd_pack_ctx_t *     ctx,
                                                      end_ticks-(long)(tick_per_ns*(double)FD_PACK_AUCTION_FINAL_NS), LONG_MAX );
     ctx->auction_last_attempt_tick     = now_ticks - ctx->auction_interval_tick;
     ctx->auction_next_tick             = now_ticks;
-    ctx->slot_dynamic_max_microblocks  = ctx->slot_max_microblocks;
-    ctx->slot_mixin_per_tick           = fd_ulong_if( ctx->_became_leader->hashcnt_per_tick>1UL, ctx->_became_leader->hashcnt_per_tick-1UL, 0UL ); /* 0: low power / alpenglow, no hash budget */
-    ctx->slot_tick_duration_ns         = ctx->_became_leader->tick_duration_ns;
-    ctx->pending_reduce_mb_bound       = 0;
     fd_pack_limits_t limits[ 1 ];
     limits->max_cost_per_block = ctx->limits.slot_max_cost;
     limits->max_data_bytes_per_block = ctx->slot_max_data;
@@ -1535,8 +1410,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->slot_microblock_cnt           = 0UL;
   ctx->pack_txn_cnt                  = 0UL;
   ctx->slot_max_microblocks          = 0UL;
-  ctx->slot_dynamic_max_microblocks  = 0UL;
-  ctx->pending_reduce_mb_bound       = 0;
   ctx->slot_max_data                 = 0UL;
   ctx->drain_execle                  = 0;
   ctx->rng                           = rng;
@@ -1561,6 +1434,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->limits.slot_max_write_cost_per_acct = limits_lower->max_write_cost_per_acct;
 
   ctx->execle_cnt       = tile->pack.execle_tile_count;
+  ctx->done_packing_cnt = 0U;
   ctx->poll_cursor      = 0;
   ctx->skip_cnt         = 0L;
   ctx->execle_idle_bitset = fd_ulong_mask_lsb( (int)tile->pack.execle_tile_count );
@@ -1571,6 +1445,7 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->execle_expect[ i ] = ULONG_MAX;
     if( FD_UNLIKELY( !ctx->execle_current[ i ] ) ) FD_LOG_ERR(( "execle tile %lu has no busy flag", i ));
     ctx->execle_ready_at[ i ] = 0L;
+    ctx->execle_sent    [ i ] = 0U;
     FD_TEST( ULONG_MAX==fd_fseq_query( ctx->execle_current[ i ] ) );
   }
 
@@ -1663,18 +1538,17 @@ populate_allowed_fds( fd_topo_t const *      topo,
    after_credit:
      A. TIMED_OUT. Sets ctx->leader_slot=ULONG_MAX. return.
      B. DONE_DRAINING. *after* DONE_PACKING. return.
-     C. REDUCE_MB_BOUND. return.
-     D. SCHEDULE_MB. *doesn't* return.
-     E. EXHAUST_MICROBLOCKS. Sets ctx->leader_slot=ULONG_MAX. return.
+     C. SCHEDULE_MB. *doesn't* return.
+     D. EXHAUST_MICROBLOCKS. Sets ctx->leader_slot=ULONG_MAX. return.
    after_frag:
-   	 F. ABANDONED. Requires ctx->leader_slot!=ULONG_MAX
+   	 E. ABANDONED. Requires ctx->leader_slot!=ULONG_MAX
 
      It isn't possible to get a burst of 3, but a burst of 2 is possible
      in these situations.
 
-     C -> F
-     D -> F
-     D -> E
+     B -> E
+     C -> E
+     C -> D
  */
 #define STEM_BURST (2UL)
 
@@ -1702,7 +1576,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
 
 #include "../stem/fd_stem.c"
 
-fd_topo_run_tile_t fd_tile_pack = {
+fd_topo_run_tile_t fd_tile_pack_stock = { /* see fd_pack_select_tile.c */
   .name                     = "pack",
   .populate_allowed_seccomp = populate_allowed_seccomp,
   .populate_allowed_fds     = populate_allowed_fds,

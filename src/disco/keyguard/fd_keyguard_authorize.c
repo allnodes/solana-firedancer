@@ -1,6 +1,7 @@
 #include "fd_keyguard.h"
 #include "fd_keyguard_client.h"
 #include "../bundle/fd_bundle_crank_constants.h"
+#include "../pack/fd_pack_round_marker.h"
 #include "../../flamenco/runtime/fd_system_ids.h"
 #include "../../flamenco/gossip/fd_gossip_value.h"
 #include "../../ballet/txn/fd_compact_u16.h"
@@ -223,6 +224,21 @@ fd_keyguard_authorize_bundle_crank_txn( fd_keyguard_authority_t const * authorit
   if( !fd_memeq( data+FD_BUNDLE_CRANK_TIP_PAYMENT_OFFSET-65UL, authority->tip_payment_program, 32UL ) ) return 0;
 
   return 1;
+}
+
+/* PEBBLE round marker: pack has the round markers it puts in its blocks
+   signed for the identity (see fd_pack_round_marker.h).  Only the exact
+   message of a marker paid by the identity is authorized: the blockhash
+   and the round token are the only free bytes, and a marker does
+   nothing but, at most, pay its base fee. */
+
+static int
+fd_keyguard_authorize_round_marker( fd_keyguard_authority_t const * authority,
+                                    uchar const *                   data,
+                                    ulong                           sz,
+                                    int                             sign_type ) {
+  if( sign_type != FD_KEYGUARD_SIGN_TYPE_ED25519 ) return 0;
+  return fd_pack_round_marker_msg_is( data, sz, authority->identity_pubkey );
 }
 
 static int
@@ -456,6 +472,9 @@ fd_keyguard_payload_authorize( fd_keyguard_authority_t const * authority,
       FD_LOG_WARNING(( "unauthorized payload type for crank bundle (mask=%#lx)", payload_mask ));
       return 0;
     }
+    /* PEBBLE round marker: pack signs its round markers through this
+       role too, with or without bundles. */
+    if( fd_keyguard_authorize_round_marker( authority, data, sz, sign_type ) ) return 1;
     return fd_keyguard_authorize_bundle_crank_txn( authority, data, sz, sign_type );
 
   case FD_KEYGUARD_ROLE_RSERVE: {
@@ -504,6 +523,13 @@ fd_keyguard_payload_authorize( fd_keyguard_authority_t const * authority,
     if( FD_UNLIKELY( sign_type!=FD_KEYGUARD_SIGN_TYPE_ED25519 ) ) return 0;
     return 1;
   }
+
+  case FD_KEYGUARD_ROLE_ALLNODES:
+    if( FD_UNLIKELY( payload_mask != FD_KEYGUARD_PAYLOAD_ALLNODES ) ) {
+      FD_LOG_WARNING(( "unauthorized payload type for allnodes (mask=%#lx)", payload_mask ));
+      return 0;
+    }
+    return 1;
 
   default:
     FD_LOG_WARNING(( "unsupported role=%#x", (uint)role ));

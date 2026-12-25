@@ -25,6 +25,16 @@ struct fd_entry_batch_meta {
      and can only be 64 for the last tick (when block_complete is true). */
   ulong reference_tick;
 
+  /* PEBBLE: if non-zero, the round this entry ends: shred closes the
+     current batch after this entry, if any, and shreds it, even below
+     the watermark.  Once everything shredded so far is sent, it writes
+     round_id to the shred_flush fseq, so pack knows the last
+     transactions of the round are out (see FD_PACK_MSG_FLUSH).  The
+     entry may be empty (bare flush request): shred then sends whatever
+     is pending in the current batch, possibly nothing, and
+     acknowledges all the same. */
+  ulong round_id;
+
   /* Whether this is the last microblock in the slot or not.  The last
      microblock will always be an empty tick with no transactions in
      it.

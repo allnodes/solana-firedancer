@@ -677,6 +677,15 @@ fd_bundle_client_visit_pb_bundle_uuid(
     return false;
   }
 
+  /* PEBBLE: discard the bundle.  The header was decoded by the first
+     pass, and nanopb skips the bytes left unread in istream. */
+  if( FD_UNLIKELY( ctx->discard_bundles ) ) {
+    ctx->metrics.bundle_received_cnt++;
+    ctx->metrics.bundle_discarded_cnt++;
+    fd_bundle_client_sample_rx_delay( ctx, &bundle.bundle.header.ts );
+    return true;
+  }
+
   /* At this opint, ctx->bundle_txn_cnt is correctly set.  Too many txns
      is treated as a NOP.
 
@@ -824,6 +833,7 @@ fd_bundle_client_handle_builder_fee_info(
   long validity_duration_ns = (long)( 60e9 * 5. ); /* 5 minutes */
   ctx->builder_info_avail = 1;
   ctx->builder_info_valid_until = fd_bundle_now( ctx ) + validity_duration_ns;
+  ctx->builder_info_dirty = 1; /* PEBBLE */
 }
 
 static void

@@ -702,6 +702,7 @@ FD_UNIT_TEST( bundle_client_request_builder_fee_info ) {
   fd_bundle_client_grpc_rx_msg( state, pb_buf, pb_sz, FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo );
   FD_TEST( state->builder_info_avail==0 );
   FD_TEST( state->builder_info_wait==1 ); /* retry ... */
+  FD_TEST( state->builder_info_dirty==0 ); /* PEBBLE: invalid ones are not forwarded to pack */
   FD_TEST( state->builder_commission==prev_builder_commission );
   FD_TEST( 0==memcmp( state->builder_pubkey, prev_builder_pubkey, sizeof(prev_builder_pubkey) ) );
   FD_TEST( state->builder_info_valid_until==prev_builder_valid_until );
@@ -712,6 +713,7 @@ FD_UNIT_TEST( bundle_client_request_builder_fee_info ) {
   fd_bundle_client_grpc_rx_msg( state, pb_buf, pb_sz, FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo );
   FD_TEST( state->builder_info_avail==1 );
   FD_TEST( state->builder_info_wait==1 );
+  FD_TEST( state->builder_info_dirty==1 ); /* PEBBLE: to forward to pack */
   FD_TEST( state->builder_commission==2U );
   uchar decoded_builder_pubkey[ 32 ];
   FD_TEST( fd_base58_decode_32( resp.pubkey, decoded_builder_pubkey ) );
@@ -1372,6 +1374,61 @@ FD_UNIT_TEST( no_publish_before_after_credit ) {
   );
   FD_TEST( pending_txn_cnt( state->pending_txns )==3UL );
   FD_TEST( published_txn_cnt( env )==0UL );
+
+  test_bundle_env_destroy( env );
+}
+
+/* PEBBLE: with discard_bundles, bundles are counted and dropped, and
+   packets around them are still forwarded. */
+
+FD_UNIT_TEST( discard_bundles ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  fd_bundle_tile_t * state = env->state;
+  state->builder_info_avail = 1;
+  state->discard_bundles    = 1;
+
+  uchar const packet_payload0[] = { 0x55 };
+  uchar const packet_payload1[] = { 0x56, 0x56 };
+  uchar const bundle_payload0[] = { 0x66 };
+  uchar const bundle_payload1[] = { 0x67 };
+  uchar const bundle_payload2[] = { 0x68 };
+  test_packet_desc_t packets0[] = { { .payload=packet_payload0, .payload_sz=sizeof(packet_payload0) } };
+  test_packet_desc_t packets1[] = { { .payload=packet_payload1, .payload_sz=sizeof(packet_payload1) } };
+  test_packet_desc_t bundle_packets0[] = {
+    { .payload=bundle_payload0, .payload_sz=sizeof(bundle_payload0) },
+    { .payload=bundle_payload1, .payload_sz=sizeof(bundle_payload1) },
+  };
+  test_packet_desc_t bundle_packets1[] = {
+    { .payload=bundle_payload2, .payload_sz=sizeof(bundle_payload2) },
+  };
+  test_bundle_desc_t bundles[] = {
+    { .packets=bundle_packets0, .packet_cnt=2UL, .uuid={5,4,3}, .uuid_sz=3UL },
+    { .packets=bundle_packets1, .packet_cnt=1UL, .uuid={6,5,4}, .uuid_sz=3UL },
+  };
+  uchar packet_buf0[ 128 ];
+  uchar packet_buf1[ 128 ];
+  uchar bundle_buf [ 256 ];
+  ulong packet_sz0 = encode_subscribe_packets_response( packet_buf0, sizeof(packet_buf0), packets0, 1UL );
+  ulong packet_sz1 = encode_subscribe_packets_response( packet_buf1, sizeof(packet_buf1), packets1, 1UL );
+  ulong bundle_sz  = encode_subscribe_bundles_response( bundle_buf,  sizeof(bundle_buf),  bundles,  2UL );
+
+  fd_bundle_client_grpc_rx_msg( state, packet_buf0, packet_sz0, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets );
+  fd_bundle_client_grpc_rx_msg( state, bundle_buf,  bundle_sz,  FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles );
+  fd_bundle_client_grpc_rx_msg( state, packet_buf1, packet_sz1, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets );
+
+  FD_TEST( state->metrics.decode_fail_cnt     ==0UL );
+  FD_TEST( state->metrics.bundle_received_cnt ==2UL );
+  FD_TEST( state->metrics.bundle_discarded_cnt==2UL );
+  FD_TEST( state->metrics.packet_received_cnt ==2UL );
+  FD_TEST( state->bundle_seq==0UL );
+  FD_TEST( pending_txn_cnt( state->pending_txns )==2UL );
+
+  fd_bundle_pending_txn_t const * txn = pending_txn_peek_head( state->pending_txns );
+  FD_TEST( txn->sig==0UL && txn->bundle_seq==0UL && txn->payload_sz==1UL && txn->payload[0]==0x55 );
+  pending_txn_remove_head( state->pending_txns );
+  txn = pending_txn_peek_head( state->pending_txns );
+  FD_TEST( txn->sig==0UL && txn->bundle_seq==0UL && txn->payload_sz==2UL && txn->payload[0]==0x56 );
 
   test_bundle_env_destroy( env );
 }

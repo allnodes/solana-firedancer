@@ -83,12 +83,13 @@ def _source_converter(metric: ET.Element) -> 'HistogramConverter':
     return HistogramConverter.NANOSECONDS
 
 class EnumValue:
-    def __init__(self, value: int, name: str, label: str, renamed_from: Optional[str] = None, deprecated: bool = False):
+    def __init__(self, value: int, name: str, label: str, renamed_from: Optional[str] = None, deprecated: bool = False, telemetry: bool = True):
         self.value = value
         self.name = name
         self.label = label
         self.renamed_from = renamed_from
         self.deprecated = deprecated
+        self.telemetry = telemetry # telemetry="false": kept out of ClickHouse
 
 class EnumGroup:
     def __init__(self, name: str, values: List[EnumValue]):
@@ -103,6 +104,10 @@ class MetricEnum:
 
     def live(self) -> List[EnumValue]:
         return [ v for v in self.values if not v.deprecated ]
+
+    def sent(self) -> List[EnumValue]:
+        """Live values that are sent to telemetry."""
+        return [ v for v in self.live() if v.telemetry ]
 
     def group_mask(self, group: EnumGroup) -> int:
         return sum(1 << self.values.index(v) for v in group.values)
@@ -261,6 +266,11 @@ def is_deprecated(el: ET.Element) -> bool:
     if d not in (None, 'true'): raise Exception(f'{el.attrib.get("name")}: deprecated= only takes "true"')
     return d == 'true'
 
+def _value_telemetry(enum: ET.Element, value: ET.Element) -> bool:
+    t = value.attrib.get('telemetry')
+    if t not in (None, 'false'): raise Exception(f'{enum.attrib["name"]}.{value.attrib["name"]}: telemetry= only takes "false"')
+    return t != 'false'
+
 def _parse_enum(enum: ET.Element) -> MetricEnum:
     values = [
         EnumValue(
@@ -269,6 +279,7 @@ def _parse_enum(enum: ET.Element) -> MetricEnum:
             label=value.attrib['label'],
             renamed_from=value.attrib.get('renamed_from'),
             deprecated=is_deprecated(value),
+            telemetry=_value_telemetry(enum, value),
         )
         for value in enum.findall('int')
     ]
@@ -283,6 +294,7 @@ def _parse_enum(enum: ET.Element) -> MetricEnum:
             if m not in by_name:
                 if m in { v.name for v in values }: raise Exception(f'{enum.attrib["name"]}: group {gname} names deprecated value {m}; drop it from the group')
                 raise Exception(f'{enum.attrib["name"]}: group {gname} names unknown value {m}')
+            if not by_name[m].telemetry: raise Exception(f'{enum.attrib["name"]}: group {gname} names value {m}, which has telemetry="false"')
         groups.append(EnumGroup(gname, [by_name[m] for m in members]))
     if groups and len(values) > 64: raise Exception(f'{enum.attrib["name"]}: groups need at most 64 values')
     return MetricEnum(name=enum.attrib['name'], values=values, groups=groups)

@@ -185,6 +185,20 @@ main( int     argc,
   FD_TEST(  strstr( user_json, "\"account_blocklist\":[]" ) );
   FD_LOG_NOTICE(( "user config json %s", user_json ));
 
+  /* PEBBLE: the settings upstream does not have are in neither */
+  FD_TEST( !strstr( json, "round_delay_us" ) && !strstr( json, "round_max_duration_us" ) );
+  static char const pebble_toml[] =
+    "[tiles.pack]\n"
+    "  round_delay_us = 5000\n"
+    "  max_pending_transactions = 1000\n"
+    "  round_max_duration_us = 2000\n";
+  strcpy( config->user_config, pebble_toml );
+  config->user_config_len = strlen( pebble_toml );
+  user_len = fd_config_user_toml_to_json( config, user_json, sizeof(user_json) );
+  FD_TEST( user_len && user_len==strlen( user_json ) );
+  FD_TEST(  strstr( user_json, "\"pack\":{\"max_pending_transactions\":1000}" ) );
+  FD_TEST( !strstr( user_json, "round_delay_us" ) && !strstr( user_json, "round_max_duration_us" ) );
+
   /* the full default.toml vocabulary must classify: an unlisted string
      key aborts here rather than on an operator's boot */
   FD_TEST( strlen( default_config )<sizeof(config->user_config) );

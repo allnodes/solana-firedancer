@@ -180,6 +180,12 @@ FD_STATIC_ASSERT( FD_PACK_MAX_TXN_COST < (ulong)UINT_MAX, fd_pack_max_cost );
 /* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.1/cost-model/src/block_cost_limits.rs#L39-L41 */
 #define FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK        ( 100UL*1000UL*1000UL )
 
+/* PEBBLE: the most pack_alloc of a transaction, Agave's
+   MAX_PERMITTED_ACCOUNTS_DATA_ALLOCATIONS_PER_TRANSACTION (the account
+   data growth limit of a transaction, FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN
+   in the runtime), see fd_pack_compute_cost. */
+#define FD_PACK_MAX_TXN_ALLOC                       ( 20UL*1024UL*1024UL )
+
 FD_STATIC_ASSERT( FD_MAX_TXN_PER_SLOT_CU==(FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUND/FD_PACK_MIN_TXN_COST), max_txn_per_slot_cu );
 
 /* The txncache should at most store one entry for each transaction, so
@@ -407,7 +413,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
      allocation. See
      https://github.com/anza-xyz/agave/blob/2a61a3ecd417b0515c0b2f322d0128394f20626b/cost-model/src/cost_model.rs#L317-L318
    */
-  allocated_data = fd_ulong_min( allocated_data, 20UL*1024UL*1024UL ); /* MAX_PERMITTED_ACCOUNTS_DATA_ALLOCATIONS_PER_TRANSACTION */
+  allocated_data = fd_ulong_min( allocated_data, FD_PACK_MAX_TXN_ALLOC ); /* MAX_PERMITTED_ACCOUNTS_DATA_ALLOCATIONS_PER_TRANSACTION */
 #undef MAX_ALLOC
 #undef DEFAULT_ALLOC
 
