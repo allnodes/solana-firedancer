@@ -95,6 +95,7 @@ static inline void
 metrics_write( fd_bundle_tile_t * ctx ) {
   FD_MCNT_SET  ( BUNDLE, TXN_RX,                    ctx->metrics.txn_received_cnt              );
   FD_MCNT_SET  ( BUNDLE, BUNDLE_RX,                 ctx->metrics.bundle_received_cnt           );
+  FD_MCNT_SET  ( BUNDLE, BUNDLE_DISCARDED,          ctx->metrics.bundle_discarded_cnt          ); /* PEBBLE */
   FD_MCNT_SET  ( BUNDLE, STANDALONE_TXN_RX,         ctx->metrics.packet_received_cnt           );
   FD_MCNT_SET  ( BUNDLE, PROTOBUF_RX_BYTES,         ctx->metrics.proto_received_bytes          );
   FD_MCNT_SET  ( BUNDLE, PING_ACKED,                ctx->metrics.ping_ack_cnt                  );
@@ -296,6 +297,20 @@ after_credit( fd_bundle_tile_t *  ctx,
       ctx->bundle_status_plugin = (uchar)ctx->bundle_status_recent;
       *charge_busy = 1;
     }
+  }
+
+  /* PEBBLE: forward the block builder info to pack */
+  if( FD_UNLIKELY( ctx->builder_info_dirty ) ) {
+    if( ctx->builder_out.mem ) {
+      fd_bundle_builder_info_t * info = fd_chunk_to_laddr( ctx->builder_out.mem, ctx->builder_out.chunk );
+      fd_memcpy( info->pubkey, ctx->builder_pubkey, 32UL );
+      info->commission = ctx->builder_commission;
+      ulong tspub = (ulong)fd_frag_meta_ts_comp( fd_tickcount() );
+      fd_stem_publish( stem, ctx->builder_out.idx, 0UL, ctx->builder_out.chunk, sizeof(fd_bundle_builder_info_t), 0UL, 0UL, tspub );
+      ctx->builder_out.chunk = fd_dcache_compact_next( ctx->builder_out.chunk, sizeof(fd_bundle_builder_info_t), ctx->builder_out.chunk0, ctx->builder_out.wmark );
+      *charge_busy = 1;
+    }
+    ctx->builder_info_dirty = 0;
   }
 }
 
@@ -557,6 +572,16 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->plugin_out = bundle_out_link( topo, &topo->links[ tile->out_link_id[ plugin_out_idx ] ], plugin_out_idx );
   } else {
     ctx->plugin_out = (fd_bundle_out_ctx_t){ .idx=ULONG_MAX };
+  }
+
+  /* PEBBLE: the link only exists with the pebble strategy, which
+     discards the bundles. */
+  ulong builder_out_idx = fd_topo_find_tile_out_link( topo, tile, "bundle_pack", tile->kind_id );
+  ctx->discard_bundles = builder_out_idx!=ULONG_MAX;
+  if( builder_out_idx!=ULONG_MAX ) {
+    ctx->builder_out = bundle_out_link( topo, &topo->links[ tile->out_link_id[ builder_out_idx ] ], builder_out_idx );
+  } else {
+    ctx->builder_out = (fd_bundle_out_ctx_t){ .idx=ULONG_MAX };
   }
 
   /* Set socket receive buffer size */

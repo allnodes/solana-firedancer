@@ -284,11 +284,11 @@ test_timestamps( fd_gui_t * gui ) {
   txn.flags = FD_TXN_P_FLAGS_EXECUTE_SUCCESS | (200U<<24);
   fd_txn_ns_dt_t dt = { .load_start=10.4f, .check_start=20.6f, .exec_start=30.4f, .commit_start=60.6f, .commit_end=100.4f };
   long const leader_now = 30000000000L;
-  fd_gui_microblock_execution_end( gui, leader_now, 3UL, 500UL, 1UL, &txn, 17UL, dt, tick, 0UL, 7UL, leader_now );
+  fd_gui_microblock_execution_end( gui, leader_now, 3UL, 500UL, 1UL, &txn, 17UL, dt, tick, 0UL, NULL, 7UL, leader_now );
   txn.flags = 0U;
-  fd_gui_microblock_execution_end( gui, leader_now, 3UL, 500UL, 1UL, &txn, 18UL, dt, tick, 0UL, 7UL, leader_now );
+  fd_gui_microblock_execution_end( gui, leader_now, 3UL, 500UL, 1UL, &txn, 18UL, dt, tick, 0UL, NULL, 7UL, leader_now );
   txn.flags = FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
-  fd_gui_microblock_execution_end( gui, leader_now, 3UL, 500UL, 1UL, &txn, 19UL, dt, LONG_MAX, 0UL, 7UL, leader_now );
+  fd_gui_microblock_execution_end( gui, leader_now, 3UL, 500UL, 1UL, &txn, 19UL, dt, LONG_MAX, 0UL, NULL, 7UL, leader_now );
   value = field( query( gui, "query_txn_meta", leader_now, leader_now+1L ), "value" );
   FD_TEST( count( field( value, "txn_idx" ) )==1UL );
   FD_TEST( number( element( field( value, "txn_idx" ), 0UL ) )==17UL );

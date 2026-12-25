@@ -67,6 +67,7 @@ def _variants(e: MetricEnum) -> dict:
     """LowCardinality variants of an enum; '_from' carries renamed_from."""
     out = {}
     for v in e.values:
+        if not v.telemetry: continue
         d = { 'description': v.label }
         if v.deprecated:   d['deprecated'] = True
         if v.renamed_from: d['_from'] = _history(v.renamed_from)
@@ -84,6 +85,7 @@ def metric_field(metric: Metric, el: ET.Element) -> dict:
         t = 'Bool' if getattr(metric, 'is_bool', False) else 'UInt64'
         sub = {}
         for v in metric.enum.values:
+            if not v.telemetry: continue
             e = { 'type': t, 'description': v.label }
             if t == 'UInt64': e['compression'] = codec
             if v.deprecated: e['deprecated'] = True
@@ -93,7 +95,7 @@ def metric_field(metric: Metric, el: ET.Element) -> dict:
         # Summed ALIAS columns <metric>_<name>, one per <group>, plus all live
         # values for counters (a gauge enum need not be additive)
         aliases = { snake(g.name): [ snake(v.name) for v in g.values ] for g in metric.enum.groups }
-        if metric.type == MetricType.COUNTER: aliases = { 'all': [ snake(v.name) for v in metric.enum.live() ], **aliases }
+        if metric.type == MetricType.COUNTER: aliases = { 'all': [ snake(v.name) for v in metric.enum.sent() ], **aliases }
         if t == 'UInt64' and aliases: f['aliases'] = aliases
     elif isinstance(metric, GaugeMetric) and metric.states:
         f = { 'type': 'LowCardinality(String)', 'description': desc, 'variants': _variants(metric.states) }

@@ -415,6 +415,7 @@ before_frag( fd_gui_ctx_t * ctx,
 
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EXECRP_REPLAY && sig>>32!=FD_EXECRP_TT_TXN_EXEC &&
                  sig>>32!=FD_EXECRP_TT_LTHASH_SUB && sig>>32!=FD_EXECRP_TT_LTHASH_ADD ) ) return 1;
+  if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_PACK_POH && fd_pack_msg_is_flush( sig ) ) ) return 1; /* PEBBLE */
 
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_GOSSIP_OUT &&
                  (sig==FD_GOSSIP_UPDATE_TAG_WFS_DONE || sig==FD_GOSSIP_UPDATE_TAG_PEER_SATURATED) ) ) return 1;
@@ -680,6 +681,7 @@ after_frag( fd_gui_ctx_t *      ctx,
                                           (sz-sizeof( fd_microblock_execle_trailer_t ))/sizeof( fd_txn_e_t ),
                                           (uint)trailer->microblock_idx,
                                           trailer->pack_txn_idx,
+                                          trailer->round_id,
                                           trailer->bank_seq,
                                           fd_clock_tile_now( ctx->clock ) );
       } else {
@@ -707,6 +709,7 @@ after_frag( fd_gui_ctx_t *      ctx,
                                       trailer->txn_ns_dt,
                                       trailer->exec_end_ticks,
                                       trailer->tips,
+                                      trailer->changed_acct_mask,
                                       trailer->bank_seq,
                                       fd_clock_tile_now( ctx->clock ) );
       break;

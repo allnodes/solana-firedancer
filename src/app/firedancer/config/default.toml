@@ -1682,6 +1682,10 @@ telemetry = true
 
     # The bundle tile receives bundles from a block producer remote
     # endpoint and forwards them for execution to pack.
+    #
+    # With the "pebble" schedule_strategy (see [tiles.pack]) the bundles
+    # are dropped.  The standard transactions the block engine sends are
+    # not, and the tip crank transaction is still inserted when needed.
     [tiles.bundle]
         # True if a bundle tile should be enabled, which receives
         # bundles from a remote block engine and forwards them for
@@ -1810,10 +1814,82 @@ telemetry = true
         #   not included in the auctions but are scheduled as soon as
         #   they arrive, without waiting for auctions to complete.
         #
+        #  "pebble"
+        #   Pebble V3, by Puffin Validator.  Not one of the Firedancer
+        #   team's strategies.  Transactions are scheduled during
+        #   frequent rounds.  A round is held among the transactions that
+        #   arrived before its start, sorted by reward per cost, with
+        #   each writable account counted as 5000 CUs instead of the
+        #   standard 300, which favors transactions locking fewer
+        #   accounts.  The ones arriving during a round wait for the
+        #   next one.
+        #   Once a transaction of the round changed an account (a
+        #   failed transaction changes nothing), no other transaction
+        #   writing that account is included in the same round.  A
+        #   transaction is also skipped if it conflicts with a higher
+        #   priority one that could not be scheduled yet.
+        #
+        #   A round lasts until no more of its transactions can be
+        #   scheduled, until the block has consumed (as reported after
+        #   execution) its share of CUs for the time elapsed in the slot
+        #   plus round_delay_us, or for at most round_max_duration_us.
+        #   The share reaches the full block at the earliest time the
+        #   slot can end: round_delay_us plus 1 ms before its end,
+        #   except in the last slot of the leader window, where it is
+        #   the end of the slot.
+        #   If it included transactions, the shreds are then flushed,
+        #   and the next round starts round_delay_us after shred sent
+        #   them.  Otherwise, or if the block already consumed its share
+        #   of CUs when a round was about to start, the next round
+        #   starts round_delay_us later.
+        #
+        #   A round is the last of its slot when, as it ends or is
+        #   postponed, the next one could not start before the end of
+        #   the slot (or last 1 ms, except in the last slot of the
+        #   leader window), even if shred sent its shreds at once.  It
+        #   does not flush and its target becomes the full block.  It
+        #   ends the slot early, giving the time left to the next slot
+        #   of the window, when the block is full, or when it lasted
+        #   round_max_duration_us or has no more transactions to
+        #   schedule.  If shred sends the shreds of a round too late
+        #   for another one, the slot ends early too.  In the last slot
+        #   of the window, only a full block ends the slot early: the
+        #   last round is not limited by round_max_duration_us, and
+        #   when it has no more transactions to schedule, it ends
+        #   without ending the slot.
+        #
+        #   The pebble strategy drops bundles (see [tiles.bundle]),
+        #   sends shred batches of 1 FEC set instead of 2, and always
+        #   uses the consumed CUs reported after execution, whatever
+        #   use_consumed_cus.  Each round opens with a marker
+        #   transaction signed and paid for by the identity.
+        #
+        #   When using the pebble strategy, an execle tile count of 4 is
+        #   recommended.
+        #
         # In cases of network congestion, high volume, or if seeing poor
         # block packing performance for any reason, it is recommended to
         # revert to the "balanced" strategy.
         schedule_strategy = "balanced"
+
+        # When using the pebble strategy, the delay in microseconds
+        # between the sending of the last shred of a round and the
+        # start of the next round.  This gives searchers time to
+        # react to the new state.  The first round of a slot starts
+        # round_delay_us after the start of the slot.
+        round_delay_us = 5000
+
+        # When using the pebble strategy, the maximum duration of a
+        # round in microseconds, 0 for no limit.  Only one transaction
+        # changing a given account is included per round, so more
+        # rounds in a slot means more transactions changing the same
+        # account.  This prevents a long chain of failing transactions
+        # writing the same account, which change nothing and so do not
+        # end the round, from keeping a round open.  Microblocks
+        # already sent when a round ends still belong to it.  The
+        # last round of the last slot of the leader window is not
+        # limited.
+        round_max_duration_us = 2000
 
         # If the pack tile receives a transaction that reads from or
         # writes to an address in the account_blocklist, it will reject

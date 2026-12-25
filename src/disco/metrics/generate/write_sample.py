@@ -41,7 +41,7 @@ def _entries(ms: List[Metric], fields: dict, maps: dict, prefix: str, group: str
         elif isinstance(m, (CounterEnumMetric, GaugeEnumMetric)):
             k = 'BOOL' if getattr(m, 'is_bool', False) else ( 'NS' if ns else 'U64' )
             out.append((off, num, 'OPEN', None))
-            out += [ (f'{base}_{camel2snake(v.name)}_OFF', sub[snake(v.name)][0], k, None) for v in m.enum.values if not v.deprecated ]
+            out += [ (f'{base}_{camel2snake(v.name)}_OFF', sub[snake(v.name)][0], k, None) for v in m.enum.sent() ]
             out.append(('0', 0, 'CLOSE', None))
         elif isinstance(m, GaugeMetric) and m.states:
             name = f'state_{prefix}_{snake(m.name)}'

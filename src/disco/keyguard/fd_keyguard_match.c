@@ -435,5 +435,6 @@ fd_keyguard_payload_match( uchar const * data,
   res |= fd_ulong_if( fd_keyguard_payload_matches_bls_pubkey  ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_BLS_PUBKEY,   0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_vote_history( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_VOTE_HISTORY, 0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_failov      ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_FAILOV,       0 );
+  res |= fd_ulong_if( fd_keyguard_payload_matches_allnodes    ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_ALLNODES,     0 );
   return res;
 }

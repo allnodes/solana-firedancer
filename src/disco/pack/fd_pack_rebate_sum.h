@@ -19,10 +19,31 @@ FD_STATIC_ASSERT( MAX_TXN_PER_MICROBLOCK*FD_TXN_ACCT_ADDR_MAX<4096UL, map_size )
 
 #define FD_PACK_REBATE_SUM_CAPACITY (8UL*1024UL)
 
+/* PEBBLE: changed is 1 if a transaction of the microblock changed, or
+   would have changed, the data of the account (its length or its
+   bytes) as the next transactions see it: an account it left without
+   lamports is deleted, its data emptied.  The nonce account of a
+   durable nonce transaction never counts as changed.  Execle computes
+   it (fd_pack_rebate_sum_mark_changed) in two cases only, it is 0
+   otherwise:
+   - a committed transaction of a microblock scheduled during a round:
+     pack round-locks the account until the round ends (unless the
+     rebate comes after it ended) and records the change for the
+     pre-executions (see pebble_change_seq);
+   - a pre-executed transaction that execle reverted because it would
+     have changed the account (the same call tells execle to revert
+     it): pack ignores it, pre-execution locks nothing.
+   rebate_cus is a uint instead of a ulong so that changed fits and an
+   entry stays 40 bytes, so pack reads no more cache lines per rebate.
+   A uint is enough as long as the rebates of an entry are reported at
+   least every UINT_MAX/FD_PACK_MAX_TXN_COST (about 2700) transactions,
+   and execle reports them after every microblock or bundle. */
 typedef struct {
   fd_acct_addr_t key; /* account address */
-  ulong rebate_cus;
+  uint rebate_cus;
+  int changed; /* PEBBLE */
 } fd_pack_rebate_entry_t;
+FD_STATIC_ASSERT( sizeof(fd_pack_rebate_entry_t)==40UL, rebate_entry_sz );
 
 #define FD_PACK_REBATE_SUM_MAP_FOOTPRINT (4UL*sizeof(ulong) + 16384UL*sizeof(fd_pack_rebate_entry_t))
 #define FD_PACK_REBATE_SUM_MAP_ALIGN     (8UL)
@@ -32,6 +53,12 @@ struct fd_pack_rebate_sum_private {
   ulong data_bytes_rebate;
   ulong microblock_cnt_rebate;
   ulong alloc_rebate;
+  /* PEBBLE: total_consumed is the sum of the CUs actually consumed by
+     the transactions, it fits in a uint since it is below the block
+     limit.  round_id is the Pebble round the microblock was scheduled
+     in, or 0. */
+  uint  total_consumed;
+  uint  round_id;
   int   ib_result; /* -1: IB failed, 0: not an IB, 1: IB success */
   uint  writer_cnt;
 
@@ -47,6 +74,12 @@ struct fd_pack_rebate {
   ulong data_bytes_rebate;
   ulong microblock_cnt_rebate;
   ulong alloc_rebate;
+  /* PEBBLE: total_consumed is the sum of the CUs actually consumed by
+     the transactions, it fits in a uint since it is below the block
+     limit.  round_id is the Pebble round the microblock was scheduled
+     in, or 0. */
+  uint  total_consumed;
+  uint  round_id;
   int   ib_result; /* -1: IB failed, 0: not an IB, 1: IB success */
   uint  writer_cnt;
 
@@ -109,6 +142,23 @@ fd_pack_rebate_sum_add_txn( fd_pack_rebate_sum_t         * s,
                             fd_acct_addr_t const * const * adtl_writable,
                             ulong                          txn_cnt );
 
+/* PEBBLE: fd_pack_rebate_sum_mark_changed sets the changed flag
+   of the rebate entry of each writable account the committable
+   transaction txn_out changed, adding the entry if needed.  Pack locks
+   these accounts for the rest of the round.  The nonce account of a
+   durable nonce transaction (txn_out->accounts.nonce_idx_in_txn) never
+   counts as changed.  An account left without lamports counts as
+   empty, as fd_runtime_commit_txn deletes it.  Must be called before
+   fd_runtime_commit_txn, as it compares the account data with
+   prior_data.  It can be called before or after
+   fd_pack_rebate_sum_add_txn for the same transaction.  Returns a
+   bitmask of the changed accounts, bit j set if the account at index j
+   of the txn's account list (static keys, then ALT loaded ones)
+   changed.  0 if the txn failed. */
+uint128
+fd_pack_rebate_sum_mark_changed( fd_pack_rebate_sum_t       * s,
+                                 fd_txn_out_t         const * txn_out );
+
 /* fd_pack_rebate_sum_report generates a rebate report from the state of
    the current rebate information.  s must point to a valid local join.
    out must point to a region of memory with at least
@@ -125,5 +175,35 @@ fd_pack_rebate_sum_report( fd_pack_rebate_sum_t * s,
    equivalent to calling leave, delete, new, then join. */
 void
 fd_pack_rebate_sum_clear( fd_pack_rebate_sum_t * s );
+
+/* PEBBLE: when an execle finishes a microblock, it writes the rebate of
+   the microblock in its fd_pack_execle_rebate_t, then updates its busy
+   fseq.  Pack sends no microblock to a busy execle, so the execle never
+   overwrites a rebate pack has not read yet.  bank_seq is the bank of
+   the microblock, pack ignores a rebate for another bank: a slot that
+   switches parent (fast leader handover) goes on on a new bank, with
+   its accounting reset.  sz is the size
+   of rebate, 0 if there is nothing to rebate.  preexec_reverted is 1
+   if the microblock was pre-executed and execle reverted its
+   transaction, pack reads it whatever the bank (see
+   fd_pebble_preexec_complete).  exec_ns is the time from the publication
+   of the microblock by pack to the end of its execution, in ns, and
+   exec_cus the CUs its transactions executed, counted as consumed CUs
+   are (non-execution, execution and account data CUs), reverted ones
+   included, 0 for a transaction that did not execute (it failed its
+   checks) and for the transactions of a failed bundle.  Pack learns
+   from them how long a pre-execution takes. */
+struct fd_pack_execle_rebate {
+  ulong bank_seq;
+  ulong sz;
+  ulong preexec_reverted;
+  ulong exec_ns;
+  ulong exec_cus;
+  union {
+    fd_pack_rebate_t rebate[1];
+    uchar            footprint[ FD_PACK_REBATE_MAX_SZ ];
+  };
+};
+typedef struct fd_pack_execle_rebate fd_pack_execle_rebate_t;
 
 #endif /* HEADER_fd_src_disco_pack_fd_pack_rebate_sum_h */

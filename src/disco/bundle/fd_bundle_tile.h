@@ -33,4 +33,18 @@ extern fd_topo_run_tile_t fd_tile_bundle;
 
 FD_PROTOTYPES_END
 
+/* PEBBLE: fd_bundle_builder_info_t is the block builder info the
+   block engine returned (GetBlockBuilderFeeInfo), sent to pack on the
+   bundle_pack link after each successful request, with the pebble
+   strategy only.  Pack uses it to crank the tip payment program, since
+   that strategy discards the bundles (which carry the same info).  Same
+   layout as pack's block_builder_info_t. */
+
+struct fd_bundle_builder_info {
+  uchar pubkey[ 32 ];
+  ulong commission; /* in [0,100] (percent) */
+};
+
+typedef struct fd_bundle_builder_info fd_bundle_builder_info_t;
+
 #endif /* HEADER_fd_src_disco_bundle_fd_bundle_tile_h */

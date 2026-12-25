@@ -1002,6 +1002,9 @@ pack_end_reason_to_event( int reason ) {
     case FD_PACK_END_SLOT_REASON_MICROBLOCK: return FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_MICROBLOCK_LIMIT;
     case FD_PACK_END_SLOT_REASON_ABANDONED:  return FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_ABANDONED;
     case FD_PACK_END_SLOT_REASON_REPARENTED: return FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_REPARENTED;
+    /* PEBBLE: a slot its last round ended early is reported as a
+       normal end, the telemetry schema stays upstream's */
+    case FD_PACK_END_SLOT_REASON_LAST_ROUND: return FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_TIME;
     default:                                 FD_LOG_CRIT(( "unmapped pack end reason %d", reason ));
   }
 }
@@ -1719,6 +1722,8 @@ prepare_leader_bank( fd_replay_tile_t *        ctx,
   msg->bundle->config[0]   = config[0];
   memcpy( msg->bundle->last_blockhash,     bank->f.poh.hash,      sizeof(fd_hash_t)   );
   memcpy( msg->bundle->tip_receiver_owner, tip_receiver_owner.uc, sizeof(fd_pubkey_t) );
+  msg->tx_v1                      = !!FD_FEATURE_ACTIVE_BANK( bank, enable_tx_v1 );               /* PEBBLE round marker */
+  msg->relax_fee_payer_constraint = !!FD_FEATURE_ACTIVE_BANK( bank, relax_fee_payer_constraint );
 
   msg->max_microblocks_in_slot = FD_POH_ALPENGLOW_MAX_MICROBLOCKS_PER_SLOT;
   msg->parent_unconfirmed      = ctx->leader_parent_unconfirmed;
