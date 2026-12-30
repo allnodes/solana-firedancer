@@ -3,6 +3,7 @@
 #include "../../flamenco/gossip/fd_gossip_value.h"
 #include "../../disco/repair/fd_repair_serde.h"
 #include "../../waltz/tls/fd_tls.h"
+#include "../pack/fd_pack_round_marker.h"
 
 static uchar v1_buf [ 2UL*FD_TXN_MTU ];
 static uchar v1_txn [ FD_TXN_MAX_SZ ];
@@ -217,6 +218,63 @@ test_bls_pubkey_authorize( void ) {
   FD_TEST( !fd_keyguard_payload_authorize( &authority, query, sizeof(ulong),     FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY ) );
 }
 
+/* PEBBLE round marker: the role of pack gets the exact message of a
+   round marker paid by the identity signed, whatever its blockhash and
+   its round index, and nothing close to it. */
+
+static void
+test_round_marker_authorize( void ) {
+  fd_rng_t _rng[ 1 ];
+  fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 290U, 0UL ) );
+  int const ED = FD_KEYGUARD_SIGN_TYPE_ED25519;
+  int const CR = FD_KEYGUARD_ROLE_BUNDLE_CRANK;
+
+  for( ulong iter=0UL; iter<200000UL; iter++ ) {
+    fd_keyguard_authority_t authority;
+    memset( &authority, 0xFF, sizeof(authority) ); /* tip programs without bundles */
+    uchar blockhash[ 32 ];
+    for( ulong i=0UL; i<32UL; i++ ) authority.identity_pubkey[ i ] = fd_rng_uchar( rng );
+    for( ulong i=0UL; i<32UL; i++ ) blockhash[ i ]                 = fd_rng_uchar( rng );
+    ulong token = fd_rng_ulong( rng );
+    int   noop  = (int)(iter&1UL);
+
+    uchar msg[ FD_PACK_ROUND_MARKER_NOOP_MSG_SZ ];
+    ulong sz = fd_pack_round_marker_msg( msg, noop, blockhash, authority.identity_pubkey, token );
+    FD_TEST( fd_keyguard_payload_match( msg, sz, ED )==FD_KEYGUARD_PAYLOAD_TXN );
+    FD_TEST( fd_keyguard_payload_authorize( &authority, msg, sz, CR, ED ) );
+    if( FD_LIKELY( iter>=4UL ) ) continue;
+
+    /* wrong sign type, role, size */
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sz,     CR, FD_KEYGUARD_SIGN_TYPE_SHA256_ED25519 ) );
+    for( int role=0; role<FD_KEYGUARD_ROLE_CNT; role++ ) {
+      if( role==CR ) continue;
+      FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sz, role, ED ) );
+    }
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sz-1UL, CR, ED ) );
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, FD_PACK_ROUND_MARKER_MSG_SZ+2UL, CR, ED ) );
+    /* another payer */
+    authority.identity_pubkey[ 5 ] ^= (uchar)1;
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sz, CR, ED ) );
+    authority.identity_pubkey[ 5 ] ^= (uchar)1;
+    /* any byte but the blockhash changed: refused, unless it is in the
+       token: still a marker, of another round */
+    for( ulong i=0UL; i<sz; i++ ) {
+      if( (FD_PACK_ROUND_MARKER_BLOCKHASH_OFF<=i) & (i<FD_PACK_ROUND_MARKER_BLOCKHASH_OFF+32UL) ) continue;
+      ulong token_off = FD_PACK_ROUND_MARKER_ROUND_OFF+FD_PACK_ROUND_ACCT_PREFIX_SZ;
+      for( int bit=0; bit<8; bit++ ) {
+        msg[ i ] ^= (uchar)(1<<bit);
+        int ok = fd_keyguard_payload_authorize( &authority, msg, sz, CR, ED );
+        FD_TEST( ok==( i>=token_off && i<token_off+8UL ) );
+        FD_TEST( !ok || fd_pack_round_acct_token( msg+FD_PACK_ROUND_MARKER_ROUND_OFF )!=token );
+        msg[ i ] ^= (uchar)(1<<bit);
+      }
+    }
+    FD_TEST( fd_keyguard_payload_authorize( &authority, msg, sz, CR, ED ) );
+  }
+
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
 static void
 test_vote_history_authorize( void ) {
   /* The only VoteHistory body the votor writes: identity, nine empty
@@ -300,6 +358,7 @@ main( int     argc,
   test_txn_v1_match();
   test_ag_vote_authorize();
   test_bls_pubkey_authorize();
+  test_round_marker_authorize();
   test_vote_history_authorize();
   test_failov_message();
   test_snapshot_hashes_authorize();

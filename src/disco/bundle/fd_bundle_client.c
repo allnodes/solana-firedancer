@@ -708,6 +708,14 @@ fd_bundle_client_handle_bundle( fd_bundle_tile_t * ctx,
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) return 0;
   }
 
+  /* PEBBLE: discard the bundle, it was decoded above. */
+  if( FD_UNLIKELY( ctx->discard_bundles ) ) {
+    ctx->metrics.bundle_received_cnt++;
+    ctx->metrics.bundle_discarded_cnt++;
+    fd_bundle_client_sample_rx_delay( ctx, ts );
+    return 1;
+  }
+
   if( FD_UNLIKELY( fd_bundle_tile_cr_avail( ctx )<cnt ) ) {
     ctx->metrics.backpressure_drop_cnt += cnt;
     return 1;
@@ -874,6 +882,7 @@ fd_bundle_client_handle_builder_fee_info(
   long validity_duration_ns = (long)( 60e9 * 5. ); /* 5 minutes */
   ctx->builder_info_avail = 1;
   ctx->builder_info_valid_until = fd_bundle_now( ctx ) + validity_duration_ns;
+  ctx->builder_info_dirty = 1; /* PEBBLE */
   return;
 
 decode_fail:

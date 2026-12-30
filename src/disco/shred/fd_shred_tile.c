@@ -14,6 +14,7 @@
 #include "../../util/pod/fd_pod_format.h"
 #include "fd_shredder.h"
 #include "fd_shred_batch.h"
+#include "fd_pebble_shred_batch.h"
 #include "fd_shred_dest.h"
 #include "fd_fec_resolver.h"
 #include "fd_stake_ci.h"
@@ -106,7 +107,7 @@
 #define SIGN_OUT_IDX    2
 #define IN_LINK_MAX     33UL
 
-FD_STATIC_ASSERT( sizeof(fd_entry_batch_meta_t)==56UL, poh_shred_mtu );
+FD_STATIC_ASSERT( sizeof(fd_entry_batch_meta_t)==64UL, poh_shred_mtu ); /* PEBBLE: +round_id */
 
 #define FD_SHRED_ADD_SHRED_EXTRA_RETVAL_CNT 3
 FD_STATIC_ASSERT( FD_SHRED_ADD_SHRED_EXTRA_RETVAL_CNT+FD_FEC_RESOLVER_ADD_SHRED_RETVAL_CNT==FD_METRICS_ENUM_SHRED_PROCESS_RESULT_CNT, metrics );
@@ -145,6 +146,7 @@ typedef struct {
   ulong            fec_set_idx;
   ulong            tsorig;
   fd_bmtree_node_t merkle_root;
+  ulong            round_id; /* PEBBLE: written to the shred_flush fseq once this set is sent, 0 if none */
 } fd_shred_sign_pend_t;
 
 typedef struct {
@@ -175,6 +177,24 @@ typedef struct {
   ulong                      future_slot;
 
   ulong poh_in_expect_seq;
+
+  /* PEBBLE: flush_fseq is where we write the round id of the last flush
+     request we sent out, and when (see fd_pack_flush_ack).  Every shred
+     tile sees the flush requests, but only the one that shreds the
+     leader batches (tile 0) sends them out: NULL in the others, which
+     must not acknowledge them, and in all of them without block
+     production.  round_id is the round id of the current motor frag, 0
+     if it requests no flush, used between during_frag and after_frag.
+     usage counts the entry bytes of ctx->slot that pack accounts in its
+     data budget, which we report with each acknowledgment (see
+     fd_pack_flush_report_t). */
+  ulong * flush_fseq;
+  ulong   round_id;
+  fd_shred_batch_usage_t usage[1];
+
+  /* FD_SHRED_BATCH_WMARK_CHAINED, or with the pebble strategy
+     FD_PEBBLE_SHRED_BATCH_WMARK_CHAINED */
+  ulong   batch_wmark;
 
   ushort net_id;
 
@@ -544,6 +564,7 @@ during_frag( fd_shred_ctx_t * ctx,
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_POH ) ) {
     ctx->send_fec_set_cnt = 0UL;
+    ctx->round_id         = 0UL; /* PEBBLE */
 
     /* This is a frag from the PoH tile.  We'll copy it to our pending
        microblock batch and shred it if necessary (last in block or
@@ -552,17 +573,24 @@ during_frag( fd_shred_ctx_t * ctx,
        just won't send these shreds out and we'll reuse the FEC set for
        the next one.  From a higher level though, if we do get overrun,
        a bunch of shreds will never be transmitted, and we'll end up
-       producing a block that never lands on chain. */
+       producing a block that never lands on chain.
+
+       PEBBLE: a frag with a non-zero round_id closes and sends the
+       current batch after including its entry.  It may carry no entry
+       at all (a bare flush request). */
 
     uchar const * dcache_entry = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
     if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>FD_POH_SHRED_MTU ||
-        sz<(sizeof(fd_entry_batch_meta_t)+sizeof(fd_entry_batch_header_t)) ) )
+        (sz!=sizeof(fd_entry_batch_meta_t) && sz<(sizeof(fd_entry_batch_meta_t)+sizeof(fd_entry_batch_header_t))) ) )
       FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz,
             ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
 
     fd_entry_batch_meta_t const * entry_meta = (fd_entry_batch_meta_t const *)dcache_entry;
     uchar const *                 entry      = dcache_entry + sizeof(fd_entry_batch_meta_t);
-    ulong                         entry_sz   = sz           - sizeof(fd_entry_batch_meta_t);
+    ulong                         entry_sz   = sz           - sizeof(fd_entry_batch_meta_t); /* PEBBLE: may be 0 */
+
+    ctx->round_id = entry_meta->round_id; /* PEBBLE */
+    if( FD_UNLIKELY( !entry_sz && !ctx->round_id ) ) FD_LOG_ERR(( "empty entry without flush request" ));
 
     /* It should never be possible for this to fail, but we check it
       anyway. */
@@ -581,9 +609,14 @@ during_frag( fd_shred_ctx_t * ctx,
       ctx->pending_batch.pos            = 0UL;
       ctx->pending_batch.microblock_cnt = 0UL;
       ctx->batch_cnt                    = 0UL;
+      ctx->usage->pending_sz            = 0UL; /* PEBBLE */
 
       FD_MCNT_INC( SHRED, BATCH_ABANDONED, 1UL );
     }
+
+    /* PEBBLE: a bare flush request with nothing pending has nothing to
+       shred, after_frag still acknowledges it. */
+    if( FD_UNLIKELY( !entry_sz && !ctx->pending_batch.pos ) ) return;
 
     ctx->pending_batch.slot = target_slot;
     /* We want to send out some shreds immediately when we start a new
@@ -594,6 +627,7 @@ during_frag( fd_shred_ctx_t * ctx,
       ctx->batch_cnt = 0UL;
       ctx->slot      = target_slot;
       new_slot       = 1;
+      fd_shred_batch_usage_reset( ctx->usage ); /* PEBBLE */
 
       /* At the beginning of a new slot, prepare chained_merkle_root.
          chained_merkle_root is initialized at the block_id of the parent
@@ -644,7 +678,7 @@ during_frag( fd_shred_ctx_t * ctx,
       ctx->skip_frag = 1;
     }
 
-    ulong   pending_batch_wmark = FD_SHRED_BATCH_WMARK_CHAINED;
+    ulong   pending_batch_wmark = ctx->batch_wmark;
     uchar * chained_merkle_root = ctx->chained_merkle_root;
 
     /* If this microblock completes the block, the batch is then
@@ -657,11 +691,18 @@ during_frag( fd_shred_ctx_t * ctx,
        max_shred_idx. */
     int is_marker                = entry_meta->block_complete==-1;
     int writing_marker           = 0;
-    int forced_end_batch         = entry_meta->block_complete | new_slot;
+    /* PEBBLE: a flush request forces the end of the batch, including
+       its entry, if any, even if it crosses the watermark.  Such a
+       batch uses at most ceil((8+wmark+max_microblock_sz)/C) FEC sets,
+       i.e. 2 with the watermark of 1 FEC set, within
+       FD_SHRED_BATCH_FEC_SETS_MAX.  Pack accounts for the padding of
+       flushed batches in its data budget. */
+    int is_flush                 = !!ctx->round_id;
+    int forced_end_batch         = entry_meta->block_complete | new_slot | is_flush;
     int batch_would_exceed_wmark = ( ctx->pending_batch.pos + entry_sz ) > pending_batch_wmark;
-    int include_in_current_batch = !is_marker && ( forced_end_batch | ( !batch_would_exceed_wmark ) );
+    int include_in_current_batch = !is_marker && ( forced_end_batch | ( !batch_would_exceed_wmark ) ) && !!entry_sz;
     int process_current_batch    = is_marker ? !!ctx->pending_batch.pos : ( forced_end_batch | batch_would_exceed_wmark );
-    int init_new_batch           = !include_in_current_batch;
+    int init_new_batch           = !include_in_current_batch && !!entry_sz;
 
     if( FD_LIKELY( include_in_current_batch ) ) {
       if( FD_UNLIKELY( SHOULD_PROCESS_THESE_SHREDS ) ) {
@@ -670,6 +711,7 @@ during_frag( fd_shred_ctx_t * ctx,
       }
       ctx->pending_batch.pos            += entry_sz;
       ctx->pending_batch.microblock_cnt += 1UL;
+      fd_shred_batch_usage_add( ctx->usage, entry, entry_sz, 0 ); /* PEBBLE */
     }
 
 alpenglow_marker:
@@ -726,6 +768,7 @@ alpenglow_marker:
       ctx->pending_batch.pos            = 0UL;
       ctx->pending_batch.microblock_cnt = 0UL;
       ctx->batch_cnt++;
+      fd_shred_batch_usage_close( ctx->usage ); /* PEBBLE */
     }
 
     if( FD_UNLIKELY( init_new_batch && !writing_marker ) ) {
@@ -739,6 +782,7 @@ alpenglow_marker:
       ctx->pending_batch.slot           = target_slot;
       ctx->pending_batch.pos            = fd_ulong_if( is_marker, entry_sz-sizeof(ulong), entry_sz );
       ctx->pending_batch.microblock_cnt = fd_ulong_if( is_marker, 0UL, 1UL                 );
+      fd_shred_batch_usage_add( ctx->usage, entry, entry_sz, is_marker ); /* PEBBLE */
     }
 
     /* The entry opened a batch of its own, so close it now. */
@@ -1140,6 +1184,9 @@ after_frag( fd_shred_ctx_t *    ctx,
     for( ulong i=0UL; i<FD_FEC_SHRED_CNT; i++ ) fd_memcpy( set->data_shreds  [ i ].s->signature, ctx->signature, FD_ED25519_SIG_SZ );
     for( ulong i=0UL; i<FD_FEC_SHRED_CNT; i++ ) fd_memcpy( set->parity_shreds[ i ].s->signature, ctx->signature, FD_ED25519_SIG_SZ );
     complete_fec_set( ctx, stem, pend->fec_set_idx, &pend->merkle_root, 1, pend->tsorig );
+
+    /* PEBBLE: the last FEC set of a flushed batch is out */
+    if( FD_UNLIKELY( pend->round_id && ctx->flush_fseq ) ) fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( (uint)pend->round_id, fd_log_wallclock_host( NULL ) ) );
     return;
   }
 
@@ -1150,10 +1197,28 @@ after_frag( fd_shred_ctx_t *    ctx,
       pend->fec_set_idx = ctx->send_fec_set_idx[ k ];
       pend->tsorig      = ctx->tsorig;
       pend->merkle_root = ctx->out_merkle_roots[ k ];
+      pend->round_id    = 0UL; /* PEBBLE */
 
       memcpy( fd_chunk_to_laddr( ctx->sign_out_mem, ctx->sign_out_chunk ), ctx->out_merkle_roots[ k ].hash, 32UL );
       fd_stem_publish( stem, SIGN_OUT_IDX, FD_KEYGUARD_SIGN_TYPE_ED25519, ctx->sign_out_chunk, 32UL, 0UL, ctx->tsorig, fd_frag_meta_ts_comp( fd_tickcount() ) );
       ctx->sign_out_chunk = fd_dcache_compact_next( ctx->sign_out_chunk, 32UL, ctx->sign_out_chunk0, ctx->sign_out_wmark );
+    }
+
+    /* PEBBLE: acknowledge a flush request once everything shredded so
+       far is sent, i.e. when the newest FEC set awaiting its signature
+       is sent, or right now if there is none.  Before that, report
+       what the slot used up to here: the flush closed the pending
+       batch, so every entry received is in the data shreds produced.
+       The shredder still counts the shreds of the previous slot until
+       it shreds a batch of this one. */
+    if( FD_UNLIKELY( ctx->round_id && ctx->flush_fseq ) ) {
+      ulong data_shred_cnt = fd_ulong_if( ctx->shredder->slot==ctx->slot, ctx->shredder->data_idx_offset, 0UL );
+      fd_pack_flush_report_publish( ctx->flush_fseq, ctx->slot, ctx->round_id, data_shred_cnt, ctx->usage->closed_sz );
+      if( FD_LIKELY( ctx->sign_pend_cnt ) ) {
+        ctx->sign_pend[ (ctx->sign_pend_head+ctx->sign_pend_cnt-1UL)%FD_SHRED_SIGN_PEND_MAX ].round_id = ctx->round_id;
+      } else {
+        fd_fseq_update( ctx->flush_fseq, fd_pack_flush_ack( (uint)ctx->round_id, fd_log_wallclock_host( NULL ) ) );
+      }
     }
     return;
   }
@@ -1544,6 +1609,22 @@ unprivileged_init( fd_topo_t const *      topo,
   }
 
   ctx->poh_in_expect_seq = 0UL;
+
+  /* PEBBLE: only the tile shredding leader batches acknowledges flush
+     requests, see SHOULD_PROCESS_THESE_SHREDS. */
+  ctx->flush_fseq = NULL;
+  ctx->round_id   = 0UL;
+  fd_shred_batch_usage_reset( ctx->usage );
+
+  /* PEBBLE: shred_flush only exists with the pebble strategy.  Every
+     shred tile takes the same watermark, they must all cut the block in
+     the same batches. */
+  ulong flush_obj_id = fd_pod_query_ulong( topo->props, "shred_flush", ULONG_MAX );
+  ctx->batch_wmark = fd_ulong_if( flush_obj_id!=ULONG_MAX, FD_PEBBLE_SHRED_BATCH_WMARK_CHAINED, FD_SHRED_BATCH_WMARK_CHAINED );
+  if( FD_UNLIKELY( flush_obj_id!=ULONG_MAX && ctx->round_robin_id==0UL ) ) {
+    ctx->flush_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, flush_obj_id ) );
+    FD_TEST( ctx->flush_fseq );
+  }
 
   ctx->sign_pend_head = 0UL;
   ctx->sign_pend_cnt  = 0UL;

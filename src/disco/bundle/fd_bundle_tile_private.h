@@ -47,6 +47,7 @@ typedef struct fd_bundle_out_ctx fd_bundle_out_ctx_t;
 struct fd_bundle_metrics {
   ulong txn_received_cnt;
   ulong bundle_received_cnt;
+  ulong bundle_discarded_cnt; /* PEBBLE */
   ulong packet_received_cnt;
   ulong proto_received_bytes;
   ulong ping_ack_cnt;
@@ -136,6 +137,10 @@ struct fd_bundle_tile {
   /* Bundle state */
   ulong bundle_seq;
 
+  /* PEBBLE: if non-zero, bundles are discarded and only packets are
+     forwarded.  1 with the pebble strategy only. */
+  int discard_bundles;
+
   /* Error backoff */
   fd_rng_t rng[1];
   uint     backoff_iter;
@@ -146,6 +151,8 @@ struct fd_bundle_tile {
   fd_stem_context_t *       stem;
   fd_bundle_out_ctx_t       verify_out;
   fd_bundle_out_ctx_t       plugin_out;
+  fd_bundle_out_ctx_t       builder_out;        /* PEBBLE: bundle_pack, mem==NULL if none */
+  int                       builder_info_dirty; /* PEBBLE: to publish on builder_out */
 
   /* App metrics */
   fd_bundle_metrics_t metrics;

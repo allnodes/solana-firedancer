@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24464616UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24464624UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -226,6 +226,21 @@ jw_key_is_array( char const * path ) {
   return 0;
 }
 
+/* PEBBLE: the settings upstream does not have stay out of the boot
+   event, as the Pebble metrics stay out of telemetry
+   (telemetry="false"). */
+
+static char const * const jw_skipped_keys[] = {
+  "tiles.pack.round_delay_us",
+  "tiles.pack.round_max_duration_us",
+};
+
+static int
+jw_key_skipped( char const * path ) {
+  for( ulong i=0UL; i<sizeof(jw_skipped_keys)/sizeof(jw_skipped_keys[0]); i++ ) if( !strcmp( path, jw_skipped_keys[ i ] ) ) return 1;
+  return 0;
+}
+
 static int
 jw_key_is_index( char const * key ) {
   for( ; *key; key++ ) if( *key<'0' || *key>'9' ) return 0;
@@ -245,6 +260,7 @@ jw_pod( jw_t * w, uchar const * pod, char const * prefix ) {
     if( jw_key_is_index( info.key ) )   FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s", prefix ) ); /* array elements classify as the array */
     else if( prefix[ 0 ] )              FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s.%s", prefix, info.key ) );
     else                                FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s", info.key ) );
+    if( FD_UNLIKELY( jw_key_skipped( path ) ) ) continue; /* PEBBLE */
     jw_comma( w );
     if( !arr ) { jw_cstr( w, info.key ); jw_raw( w, ":" ); }
     if( FD_UNLIKELY( jw_key_deprecated( path ) ) ) { jw_cstr( w, REDACTED ); continue; }

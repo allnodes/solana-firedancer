@@ -360,6 +360,11 @@ typedef struct {
   /* execle_ready_at[x] means don't check execle x until tickcount is at
      least execle_ready_at[x]. */
   long     execle_ready_at[ FD_PACK_MAX_EXECLE_TILES  ];
+  /* execle_sent[x] counts the microblocks we sent to execle x */
+  uint     execle_sent    [ FD_PACK_MAX_EXECLE_TILES ];
+  /* The number of frags with a pack_idx we published on pack_poh (see
+     fd_pack_vclock_t) */
+  uint     pack_poh_cnt;
 
   fd_pack_out_ctx_t execle_out[ FD_PACK_MAX_EXECLE_TILES ];
   fd_pack_out_ctx_t poh_out;
@@ -638,6 +643,7 @@ end_slot( fd_pack_ctx_t *     ctx,
   fd_stem_publish( stem, ctx->poh_out.out_idx, fd_disco_execle_sig( ctx->leader_slot, ctx->pack_idx ), ctx->poh_out.chunk, sizeof(fd_done_packing_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
   ctx->poh_out.chunk = fd_dcache_compact_next( ctx->poh_out.chunk, sizeof(fd_done_packing_t), ctx->poh_out.chunk0, ctx->poh_out.wmark );
   ctx->pack_idx++;
+  ctx->pack_poh_cnt++;
 
   auction_end( ctx, now, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_SLOT_END_IDX );
   ctx->drain_execle        = 1;
@@ -766,6 +772,7 @@ after_credit( fd_pack_ctx_t *     ctx,
       fd_stem_publish( stem, ctx->poh_out.out_idx, fd_disco_execle_sig( msg->slot, ctx->pack_idx ), ctx->poh_out.chunk, sizeof(fd_pack_update_parent_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
       ctx->poh_out.chunk = fd_dcache_compact_next( ctx->poh_out.chunk, sizeof(fd_pack_update_parent_t), ctx->poh_out.chunk0, ctx->poh_out.wmark );
       ctx->pack_idx++;
+      ctx->pack_poh_cnt++;
       ctx->parent_switch = FD_PACK_PARENT_SWITCH_DRAINED;
       *charge_busy = 1;
     }
@@ -795,6 +802,7 @@ after_credit( fd_pack_ctx_t *     ctx,
     fd_stem_publish( stem, ctx->poh_out.out_idx, fd_disco_execle_sig( ctx->leader_slot, ctx->pack_idx ), ctx->poh_out.chunk, sizeof(fd_pack_resume_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
     ctx->poh_out.chunk = fd_dcache_compact_next( ctx->poh_out.chunk, sizeof(fd_pack_resume_t), ctx->poh_out.chunk0, ctx->poh_out.wmark );
     ctx->pack_idx++;
+    ctx->pack_poh_cnt++;
     *charge_busy = 1;
     return;
   }
@@ -989,6 +997,13 @@ after_credit( fd_pack_ctx_t *     ctx,
       trailer->pack_idx = ctx->pack_idx;
       trailer->pack_txn_idx = ctx->pack_txn_cnt;
       trailer->is_bundle = !!(microblock_dst->txnp->flags & FD_TXN_P_FLAGS_BUNDLE);
+      /* Depending on every frag sent before keeps the block in pack_idx
+         order.  The pebble strategy relaxes it (see fd_pebble_tile.c). */
+      trailer->deps.pack_poh = ctx->pack_poh_cnt;
+      for( ulong j=0UL; j<ctx->execle_cnt; j++ ) trailer->deps.execle[ j ] = ctx->execle_sent[ j ];
+      trailer->round_id     = 0U; /* no Pebble rounds */
+      trailer->preexec      = 0;
+      trailer->round_marker = 0;
 
       /* When sending MAX_TXN_PER_MICROBLOCK transactions as fd_txn_e_t
          to execle, there must be room for the trailer at the end. */
@@ -1000,6 +1015,7 @@ after_credit( fd_pack_ctx_t *     ctx,
       execle_out->chunk = fd_dcache_compact_next( execle_out->chunk, msg_sz+sizeof(fd_microblock_execle_trailer_t), execle_out->chunk0, execle_out->wmark );
       ctx->slot_microblock_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 1UL );
       ctx->pack_idx += fd_uint_if( trailer->is_bundle, (uint)schedule_cnt, 1U );
+      ctx->execle_sent[ i ] += fd_uint_if( trailer->is_bundle, (uint)schedule_cnt, 1U );
       ctx->pack_txn_cnt += schedule_cnt;
       ctx->slot_bundle_txn_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 0UL );
 
@@ -1672,6 +1688,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->limits.slot_max_v1_account_locks    = limits_lower->max_v1_account_locks;
 
   ctx->execle_cnt       = tile->pack.execle_tile_count;
+  ctx->pack_poh_cnt     = 0U;
   ctx->poll_cursor      = 0;
   ctx->skip_cnt         = 0L;
   ctx->execle_idle_bitset = fd_ulong_mask_lsb( (int)tile->pack.execle_tile_count );
@@ -1682,6 +1699,7 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->execle_expect[ i ] = ULONG_MAX;
     if( FD_UNLIKELY( !ctx->execle_current[ i ] ) ) FD_LOG_ERR(( "execle tile %lu has no busy flag", i ));
     ctx->execle_ready_at[ i ] = 0L;
+    ctx->execle_sent    [ i ] = 0U;
     FD_TEST( ULONG_MAX==fd_fseq_query( ctx->execle_current[ i ] ) );
   }
 
@@ -1788,7 +1806,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
 
 #include "../stem/fd_stem.c"
 
-fd_topo_run_tile_t fd_tile_pack = {
+fd_topo_run_tile_t fd_tile_pack_stock = { /* see fd_pack_select_tile.c */
   .name                     = "pack",
   .populate_allowed_seccomp = populate_allowed_seccomp,
   .populate_allowed_fds     = populate_allowed_fds,

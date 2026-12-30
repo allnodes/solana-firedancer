@@ -830,8 +830,8 @@ test_txn_insert_bounds( fd_gui_t * gui ) {
   fd_txn_ns_dt_t dt = {0};
   for( ulong i=0UL; i<2UL; i++ ) {
     long start_ns = sec_ns( 11UL-i );
-    fd_gui_microblock_execution_begin( gui, start_ns, slot_num, txn, 1UL, (uint)i, i, bank_seq, sec_ns( 100UL+i ) );
-    fd_gui_microblock_execution_end( gui, start_ns+100L, i, slot_num, 1UL, txn->txnp, i, dt, LONG_MAX, 0UL, bank_seq, sec_ns( 102UL+i ) );
+    fd_gui_microblock_execution_begin( gui, start_ns, slot_num, txn, 1UL, (uint)i, i, 5U+(uint)i, bank_seq, sec_ns( 100UL+i ) );
+    fd_gui_microblock_execution_end( gui, start_ns+100L, i, slot_num, 1UL, txn->txnp, i, dt, LONG_MAX, 0UL, NULL, bank_seq, sec_ns( 102UL+i ) );
   }
   lslot = fd_gui_slot_leader_get( gui, slot_num, bank_seq );
   FD_TEST( lslot && lslot->begin_microblocks==2U && lslot->end_microblocks==2U );
@@ -848,8 +848,8 @@ test_txn_insert_bounds( fd_gui_t * gui ) {
 
   fd_gui_leader_slot_t * other = fd_gui_slot_leader_get_or_create( gui, slot_num, bank_seq-1UL );
   FD_TEST( other );
-  fd_gui_microblock_execution_begin( gui, sec_ns( 50UL ), slot_num, txn, 1UL, 0U, 0UL, bank_seq-1UL, sec_ns( 101UL ) );
-  fd_gui_microblock_execution_end( gui, sec_ns( 50UL )+1L, 0UL, slot_num, 1UL, txn->txnp, 0UL, dt, LONG_MAX, 0UL, bank_seq-1UL, sec_ns( 103UL ) );
+  fd_gui_microblock_execution_begin( gui, sec_ns( 50UL ), slot_num, txn, 1UL, 0U, 0UL, 0U, bank_seq-1UL, sec_ns( 101UL ) );
+  fd_gui_microblock_execution_end( gui, sec_ns( 50UL )+1L, 0UL, slot_num, 1UL, txn->txnp, 0UL, dt, LONG_MAX, 0UL, NULL, bank_seq-1UL, sec_ns( 103UL ) );
 
   fd_gui_slot_t slot = { .slot=slot_num, .bank_seq=bank_seq, .parent_slot=ULONG_MAX,
                          .completed_time=LONG_MAX, .level=FD_GUI_SLOT_LEVEL_COMPLETED,
@@ -872,6 +872,7 @@ test_txn_insert_bounds( fd_gui_t * gui ) {
   fd_jtok_str_t key;
   int has_start_times = 0;
   int has_end_times   = 0;
+  int has_round_ids   = 0; /* PEBBLE */
   fd_jtok_obj_enter( j );
   while( fd_jtok_obj_next( j, &key ) ) {
     if( !fd_jtok_str_eq( &key, "value" ) ) continue;
@@ -880,6 +881,21 @@ test_txn_insert_bounds( fd_gui_t * gui ) {
       if( !fd_jtok_str_eq( &key, "transactions" ) ) continue;
       fd_jtok_obj_enter( j );
       while( fd_jtok_obj_next( j, &key ) ) {
+        if( fd_jtok_str_eq( &key, "txn_round_ids" ) ) { /* PEBBLE */
+          char const * expected_ids[ 2 ] = { "5", "6" };
+          ulong cnt = 0UL;
+          fd_jtok_arr_enter( j );
+          while( fd_jtok_arr_next( j ) ) {
+            char const * raw; ulong raw_sz;
+            fd_jtok_raw( j, &raw, &raw_sz );
+            FD_TEST( !fd_jtok_err( j ) && cnt<2UL );
+            FD_TEST( raw_sz==strlen( expected_ids[ cnt ] ) && !memcmp( raw, expected_ids[ cnt ], raw_sz ) );
+            cnt++;
+          }
+          FD_TEST( cnt==2UL );
+          has_round_ids = 1;
+          continue;
+        }
         int is_start = fd_jtok_str_eq( &key, "txn_mb_start_timestamps_nanos" );
         int is_end   = fd_jtok_str_eq( &key, "txn_mb_end_timestamps_nanos" );
         if( !is_start && !is_end ) continue;
@@ -899,21 +915,21 @@ test_txn_insert_bounds( fd_gui_t * gui ) {
       }
     }
   }
-  FD_TEST( !fd_jtok_fini( j ) && has_start_times && has_end_times );
+  FD_TEST( !fd_jtok_fini( j ) && has_start_times && has_end_times && has_round_ids );
 
   fd_gui_store_metrics_t const * metrics = fd_gui_store_metrics( gui->db );
   ulong start_appends = metrics->ts_appends[ FD_GUI_HIST_TXN_START ];
   ulong end_appends   = metrics->ts_appends[ FD_GUI_HIST_TXN_END ];
-  fd_gui_microblock_execution_begin( gui, sec_ns( 20UL ), slot_num, txn, 1UL, 2U, 2UL, bank_seq, sec_ns( 99UL ) );
-  fd_gui_microblock_execution_end( gui, sec_ns( 20UL )+1L, 0UL, slot_num, 1UL, txn->txnp, 2UL, dt, LONG_MAX, 0UL, bank_seq, sec_ns( 99UL ) );
+  fd_gui_microblock_execution_begin( gui, sec_ns( 20UL ), slot_num, txn, 1UL, 2U, 2UL, 0U, bank_seq, sec_ns( 99UL ) );
+  fd_gui_microblock_execution_end( gui, sec_ns( 20UL )+1L, 0UL, slot_num, 1UL, txn->txnp, 2UL, dt, LONG_MAX, 0UL, NULL, bank_seq, sec_ns( 99UL ) );
   FD_TEST( metrics->ts_appends[ FD_GUI_HIST_TXN_START ]==start_appends );
   FD_TEST( metrics->ts_appends[ FD_GUI_HIST_TXN_END   ]==end_appends );
   lslot = fd_gui_slot_leader_get( gui, slot_num, bank_seq );
   FD_TEST( lslot->txn_insert_time_min_ns==sec_ns( 100UL ) );
   FD_TEST( lslot->txn_insert_time_max_ns==sec_ns( 103UL ) );
 
-  fd_gui_microblock_execution_begin( gui, sec_ns( 20UL ), slot_num, txn, 1UL, 2U, 2UL, bank_seq+1UL, sec_ns( 99UL ) );
-  fd_gui_microblock_execution_end( gui, sec_ns( 20UL )+1L, 0UL, slot_num, 1UL, txn->txnp, 2UL, dt, LONG_MAX, 0UL, bank_seq+1UL, sec_ns( 99UL ) );
+  fd_gui_microblock_execution_begin( gui, sec_ns( 20UL ), slot_num, txn, 1UL, 2U, 2UL, 0U, bank_seq+1UL, sec_ns( 99UL ) );
+  fd_gui_microblock_execution_end( gui, sec_ns( 20UL )+1L, 0UL, slot_num, 1UL, txn->txnp, 2UL, dt, LONG_MAX, 0UL, NULL, bank_seq+1UL, sec_ns( 99UL ) );
   other = fd_gui_slot_leader_get( gui, slot_num, bank_seq+1UL );
   FD_TEST( other && other->txn_insert_time_min_ns==LONG_MAX && other->txn_insert_time_max_ns==LONG_MIN );
 
@@ -2201,13 +2217,13 @@ test_timeline_leader_txns( fd_gui_t * gui ) {
     if( i ) txn.flags |= FD_TXN_P_FLAGS_FEES_ONLY | (200U<<24);
     txn.execle_cu.actual_consumed_cus = 42U;
     memset( txn.payload+1UL, (int)(i+1UL), FD_TXN_SIGNATURE_SZ );
-    fd_gui_microblock_execution_end( gui, now+1000L, 3UL, slot, 1UL, &txn, 17UL+i*3UL, dt, fd_tickcount(), 7UL, bank_seq, now );
+    fd_gui_microblock_execution_end( gui, now+1000L, 3UL, slot, 1UL, &txn, 17UL+i*3UL, dt, fd_tickcount(), 7UL, NULL, bank_seq, now );
   }
   /* Neither a non-landed transaction nor a missing commit tick produces a row. */
   txn.flags = 0U;
-  fd_gui_microblock_execution_end( gui, now, 3UL, slot, 1UL, &txn, 21UL, dt, fd_tickcount(), 7UL, bank_seq, now );
+  fd_gui_microblock_execution_end( gui, now, 3UL, slot, 1UL, &txn, 21UL, dt, fd_tickcount(), 7UL, NULL, bank_seq, now );
   txn.flags = FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
-  fd_gui_microblock_execution_end( gui, now, 3UL, slot, 1UL, &txn, 22UL, dt, LONG_MAX, 7UL, bank_seq, now );
+  fd_gui_microblock_execution_end( gui, now, 3UL, slot, 1UL, &txn, 22UL, dt, LONG_MAX, 7UL, NULL, bank_seq, now );
   FD_TEST( count_ts( gui, FD_GUI_HIST_REPLAY_TXN, ULONG_MAX )==2UL );
   fd_gui_hist_iter_t it;
   FD_TEST( !fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_REPLAY_TXN, now, now, NULL, NULL ) );
@@ -2313,7 +2329,7 @@ test_timeline_leader_txns( fd_gui_t * gui ) {
   long later       = sec_ns( 20UL );
   long tick_before = fd_tickcount();
   long commit_tick = tick_before - 1000000L;
-  fd_gui_microblock_execution_end( gui, later, 4UL, slot+1UL, 1UL, &txn, 30UL, dt, commit_tick, 0UL, bank_seq, later );
+  fd_gui_microblock_execution_end( gui, later, 4UL, slot+1UL, 1UL, &txn, 30UL, dt, commit_tick, 0UL, NULL, bank_seq, later );
   long tick_after = fd_tickcount();
   FD_TEST( !fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_REPLAY_TXN, later, later, NULL, NULL ) );
   FD_TEST( fd_gui_hist_range_next( &it ) );
@@ -2744,9 +2760,9 @@ test_timeline_agg( fd_gui_t * gui ) {
   fd_txn_ns_dt_t dt = { .load_start=10.4f, .check_start=20.6f, .exec_start=30.4f, .commit_start=60.6f, .commit_end=100.4f };
   txn.flags = FD_TXN_P_FLAGS_EXECUTE_SUCCESS | (200U<<24);
   txn.execle_cu.actual_consumed_cus = 42U;
-  fd_gui_microblock_execution_end( gui, now, 3UL, 500UL, 1UL, &txn, 17UL, dt, fd_tickcount(), 7UL, 7UL, now );
+  fd_gui_microblock_execution_end( gui, now, 3UL, 500UL, 1UL, &txn, 17UL, dt, fd_tickcount(), 7UL, NULL, 7UL, now );
   txn.flags = 0U; /* a non-landed transaction is not recorded */
-  fd_gui_microblock_execution_end( gui, now, 3UL, 500UL, 1UL, &txn, 18UL, dt, fd_tickcount(), 7UL, 7UL, now );
+  fd_gui_microblock_execution_end( gui, now, 3UL, 500UL, 1UL, &txn, 18UL, dt, fd_tickcount(), 7UL, NULL, 7UL, now );
   FD_TEST( count_ts( gui, FD_GUI_HIST_REPLAY_TXN, ULONG_MAX )==2UL );
 
   /* Error code, unknown shred indices and commit time come from the
